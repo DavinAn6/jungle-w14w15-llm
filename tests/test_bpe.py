@@ -54,7 +54,7 @@ class TestMergePair:
 
 
 class TestTrain:
-    # "aaabdaaabac"의 byte token: a=101, b=102, c=103, d=104 (byte 값 + 4)
+    # "aaabdaaabac"의 byte token: a=101(97+4), b=102(98+4), c=103, d=104 (byte 값 + 4)
     CORPUS = "aaabdaaabac"
 
     def test_merges_match_hand_calculation(self):
