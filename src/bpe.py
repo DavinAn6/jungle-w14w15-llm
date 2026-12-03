@@ -140,9 +140,9 @@ class BPETokenizer:
             tok_bytes = self.id_to_token[tok_pair[0]] + self.id_to_token[tok_pair[1]]
             self.token_to_id[tok_bytes] = cur_id
             self.id_to_token[cur_id] = tok_bytes
-
-            new_ids = merge_pair(ids, tok_pair, cur_id)
             self.merges.append(tok_pair)
+            
+            new_ids = merge_pair(ids, tok_pair, cur_id)
             ids = new_ids
             
             
