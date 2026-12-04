@@ -40,12 +40,12 @@ def scaled_dot_product_attention(queries, keys, values, mask=None, dropout=None)
     - softmax 축이 마지막 축이 아님             -> 행 합이 1이 아님
     - mask의 True/False를 반대로 사용           -> 미래 weight 테스트 실패
     """
-    attn_scores = queries @ keys.transpose(-2, -1)
+    attn_scores = queries @ keys.transpose(-2, -1)  # i행 j열은 i번째 Query와 j번째 Key의 내적.
     if mask is not None :
-        attn_scores = attn_scores.masked_fill(mask, float("-inf"))
-    scaled_scores = attn_scores / (queries.size(-1) ** 0.5)
-    attn_weights = torch.softmax(scaled_scores, dim = -1)
-    weights_for_context = dropout(attn_weights) if dropout is not None else attn_weights
-    context_vec = weights_for_context @ values
+        attn_scores = attn_scores.masked_fill(mask, float("-inf"))  # True인 칸의 가중치가 softmax 후 0이 되도록 가림.
+    scaled_scores = attn_scores / (queries.size(-1) ** 0.5)  # 벡터 성분 수 D의 제곱근으로 나눠 점수의 변동 폭을 조절.
+    attn_weights = torch.softmax(scaled_scores, dim = -1)  # 참고할 위치들에 비중을 배분. 각 행이 어텐션 가중치 α.
+    weights_for_context = dropout(attn_weights) if dropout is not None else attn_weights  # 학습 중 dropout은 가중합용 비중에 적용.
+    context_vec = weights_for_context @ values  # 각 비중을 같은 위치의 Value 벡터에 곱한 뒤 모두 더함.
 
-    return context_vec, attn_weights
+    return context_vec, attn_weights  # 문맥 벡터와 함께 softmax 직후의 가중치를 반환.
