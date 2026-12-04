@@ -44,7 +44,8 @@ def scaled_dot_product_attention(queries, keys, values, mask=None, dropout=None)
     if mask is not None :
         # softmax는 exp(점수)를 사용하므로, 가린 칸은 exp(-inf) = 0이 되도록 점수를 채움.
         attn_scores = attn_scores.masked_fill(mask, float("-inf"))  # True인 칸의 점수를 음의 무한대로 설정.
-    scaled_scores = attn_scores / (queries.size(-1) ** 0.5)  # 벡터 성분 수 D의 제곱근으로 나눠 점수의 변동 폭을 조절.
+    # 벡터 성분 수 D의 제곱근으로 나누면, 예를 들어 D=64일 때 점수 16과 8이 2와 1이 됨.
+    scaled_scores = attn_scores / (queries.size(-1) ** 0.5)  # 점수 차이를 줄여 softmax 가중치가 한 곳에 덜 쏠리게 함.
     attn_weights = torch.softmax(scaled_scores, dim = -1)  # 참고할 위치들에 비중을 배분. 각 행이 어텐션 가중치 α.
     weights_for_context = dropout(attn_weights) if dropout is not None else attn_weights  # 학습 중 dropout은 가중합용 비중에 적용.
     context_vec = weights_for_context @ values  # 각 비중을 같은 위치의 Value 벡터에 곱한 뒤 모두 더함.
