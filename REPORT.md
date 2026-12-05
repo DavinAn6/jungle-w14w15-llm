@@ -38,6 +38,9 @@ text
 ### 2.1 BPE (`get_pair_counts`, `merge_pair`, `train`)
 ### 2.2 Dataset (`GPTDatasetV1`)·Embedding
 ### 2.3 Attention (single-head, causal multi-head)
+
+- Day 5에서 토큰별 Q·K·V의 성분을 헤드로 나눈 뒤, 축을 바꿔 같은 헤드에 모든 토큰을 모았다. Day 4 함수에 한 번에 넘겨 헤드별 문맥 벡터를 얻고, 같은 토큰의 결과를 이어 붙인 뒤 출력 투영을 적용했다.
+
 ### 2.4 Block·GPT (LayerNorm, FeedForward, TransformerBlock, GPTModel, `calc_loss_batch`, generation)
 ### 2.5 분류 (`prepare_for_classification`, `last_token_logits`)
 
@@ -50,6 +53,7 @@ text
 - Day 4 단위 테스트 10개 통과. `python tools/selfcheck.py --day 4` 결과는 `10 passed in 1.16s`.
 - causal mask를 켜자 둘째 위치가 셋째 위치에 주는 가중치가 약 0.401에서 0으로 바뀌었다. 마스크를 유지하고 셋째 입력을 `[1, 1]`에서 `[9, -5]`로 바꿨다. 앞 두 문맥 벡터는 변경 전후 모두 `[1, 0]`, `[0.3302, 0.6698]`였고, `torch.allclose` 결과는 `True`였다.
 - 스케일링 실험에서 같은 점수 행을 `√64 = 8`로 나눈 뒤 softmax를 적용하자 최대 가중치가 0.873에서 0.365로 줄었다.
+- Day 5 Unit 테스트 12개 통과. `python tools/selfcheck.py --day 5` 결과는 `12 passed in 1.32s`. 출력 모양, 헤드 분리, 미래 입력의 영향 차단, 드롭아웃 전달, 투영층의 기울기를 확인했다.
 - tiny-batch overfit: 초기 loss ____ -> 최종 loss ____ (____ step)
 
 ---
@@ -87,6 +91,7 @@ AI 사용 자체는 감점 사유가 아닙니다. 사용 사실과 검증 과�
 | 출처 (교재 / HINTS.md 단계 / 동료 / AI) | 질문·참고 내용 | 먼저 시도한 것 | 직접 검증한 방법 |
 |---|---|---|---|
 | ChatGPT · Day 4 | Q·K의 행과 열, 마스크와 스케일링의 역할을 문답으로 학습하고 실험 코드와 보고서 정리를 도움받았다. | 단일 헤드 어텐션 함수를 작성하고 단위 테스트를 실행했다. | WSL에서 마스크 전후 가중치, 미래 입력 변경 전후 출력, 스케일링 전후 가중치를 직접 비교했다. |
+| ChatGPT · Day 5 | 축의 의미와 순서, Day 4 함수 호출, 출력 투영층, `reshape`와 `view`의 차이를 그림과 문답으로 확인하고 코드 주석 정리를 도움받았다. | 객관식 힌트를 바탕으로 `forward`를 직접 작성했다. 반환값에 밑줄이 표시된 뒤 빠진 Day 4 함수 호출을 추가했다. | WSL의 `mini-gpt` 환경에서 Day 5 Unit 테스트와 selfcheck를 직접 실행했다. |
 
 ---
 

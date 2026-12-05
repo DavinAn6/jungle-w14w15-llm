@@ -63,4 +63,31 @@ class MultiHeadAttention(nn.Module):
         - 결합할 때 축을 바꾼 뒤 바로 view              -> RuntimeError (memory layout 문제)
         - self.dropout을 넘기지 않음                   -> attention dropout 테스트 실패
         """
-        raise NotImplementedError("MultiHeadAttention.forward를 구현하세요.")
+        B, T, d_in = x.shape  # 배치 크기, 토큰 수, 입력 벡터의 성분 수
+        H, D = self.num_heads, self.head_dim  # 헤드 수와 헤드당 성분 수
+
+        # 같은 입력 x에 서로 다른 투영층을 적용해 토큰별 Q, K, V를 만든다.
+        queries = self.W_query(x)
+        keys = self.W_key(x)
+        values = self.W_value(x)
+
+        # reshape는 각 토큰의 d_out개 성분을 순서대로 H묶음(D개씩)으로 나눈다.
+        # transpose는 T와 H를 바꿔서 한 헤드 아래에 모든 토큰을 모은다.
+        queries = queries.reshape(B, T, H, D).transpose(1, 2)
+        keys = keys.reshape(B, T, H, D).transpose(1, 2)
+        values = values.reshape(B, T, H, D).transpose(1, 2)
+
+        # 현재 토큰 수 T에 맞게 자른다. True인 미래 위치는 Day 4 함수가 가린다.
+        mask = self.mask[:T, :T].bool() if causal_mask else None
+        # Day 4 함수에서 헤드별 참고 비중을 구하고, 그 비중으로 Value를 합산한다.
+        context_vec, attn_weights = scaled_dot_product_attention(
+            queries, keys, values, mask=mask, dropout=self.dropout
+        )
+
+        # 같은 토큰의 헤드를 한데 모으고 H와 D를 합쳐 벡터 하나로 이어 붙인다.
+        # reshape는 전치 후 기존 메모리 배치로 축을 합칠 수 없으면 복사한다.
+        context_vec = context_vec.transpose(1, 2).reshape(B, T, H * D)
+        context_vec = self.out_proj(context_vec)  # 토큰마다 헤드에서 온 성분을 섞는다.
+
+        # 요청하면 문맥 벡터와 함께 헤드별 참고 비중을 돌려준다.
+        return (context_vec, attn_weights) if return_attention_weights else context_vec
