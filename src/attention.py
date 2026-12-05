@@ -71,8 +71,11 @@ class MultiHeadAttention(nn.Module):
         keys = self.W_key(x)
         values = self.W_value(x)
 
-        # reshape는 각 토큰의 d_out개 성분을 순서대로 H묶음(D개씩)으로 나눈다.
-        # transpose는 T와 H를 바꿔서 한 헤드 아래에 모든 토큰을 모은다.
+        # reshape()는 성분 순서를 유지해 모양을 바꾼다.
+        # view()는 같은 메모리를 공유하면서 모양을 바꾼다.
+        # contiguous()는 필요하면 현재 읽는 순서대로 값을 연속된 메모리에 복사한다.
+        # 전치 후 contiguous().view(...) 대신 reshape(...)를 쓰면 필요할 때만 복사한다.
+        # d_out을 (H, D)로 나눈 뒤 T와 H를 바꿔 헤드마다 모든 토큰을 모은다.
         queries = queries.reshape(B, T, H, D).transpose(1, 2)
         keys = keys.reshape(B, T, H, D).transpose(1, 2)
         values = values.reshape(B, T, H, D).transpose(1, 2)
@@ -84,8 +87,7 @@ class MultiHeadAttention(nn.Module):
             queries, keys, values, mask=mask, dropout=self.dropout
         )
 
-        # 같은 토큰의 헤드를 한데 모으고 H와 D를 합쳐 벡터 하나로 이어 붙인다.
-        # reshape는 전치 후 기존 메모리 배치로 축을 합칠 수 없으면 복사한다.
+        # 분리의 역순: T와 H를 바꾼 뒤 같은 토큰의 인접한 H와 D를 합친다.
         context_vec = context_vec.transpose(1, 2).reshape(B, T, H * D)
         context_vec = self.out_proj(context_vec)  # 토큰마다 헤드에서 온 성분을 섞는다.
 
