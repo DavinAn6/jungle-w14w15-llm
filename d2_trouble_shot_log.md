@@ -1,9 +1,9 @@
-# Day 3 Dataset 트러블슈팅 기록
+# Day 2 BPE 트러블슈팅 기록
 
 ## 1. 환경과 실행 명령
 
-- 작업: Day 3 — Next-token Dataset과 Embedding
-- 작업 파일: `src/dataset.py`
+- 작업: Day 2 — byte-level BPE
+- 작업 파일: `src/bpe.py`
 - 환경: Apple Silicon Mac / Conda `gpt-lab`
 - Python: `3.12.16`
 - PyTorch: `2.15.0`
@@ -13,154 +13,207 @@
 ```bash
 conda activate gpt-lab
 
-# 전체 Dataset 테스트
-python -m pytest tests/test_dataset.py -v
+# 전체 BPE 테스트
+python -m pytest tests/test_bpe.py -v
 
-# input과 target의 한 칸 이동 테스트
-python -m pytest tests/test_dataset.py::TestGPTDatasetV1::test_target_is_input_shifted_by_one -v
+# 병합 순서 테스트
+python -m pytest tests/test_bpe.py::TestTrain::test_merges_match_hand_calculation -v
 
-# 샘플 수와 마지막 target 테스트
-python -m pytest tests/test_dataset.py::TestGPTDatasetV1::test_number_of_samples -v
+# 새 토큰의 bytes와 ID 등록 테스트
+python -m pytest tests/test_bpe.py::TestTrain::test_new_token_bytes_and_ids -v
 ```
 
-아래 실패 로그는 디버깅 당시 출력에서 핵심 부분을 발췌했다. 최종 예외 메시지는 공유하지 않아, 이 발췌만으로 예외 종류를 확정하지 않았다.
+아래 실패 로그는 디버깅 당시 출력에서 핵심 부분을 발췌했다.
 
-## 2. TODO — `GPTDatasetV1.__init__`
+## 2. TODO 1 — `get_pair_counts`
 
-### 2.1. 샘플 누적 대신 덮어쓰기
+### 2.1. 두 번 순회하는 방식에서 한 번 순회하는 방식으로 변경
+
+처음에는 인접 쌍을 유일한 키로 등록한 뒤, 다시 순회하며 횟수를 세는 방식으로 생각했다. 이 로직을 바탕으로 AI가 제안하고 작성한 초기 코드는 다음과 같다.
+
+```python
+reslt = {}
+for pair in zip(ids, ids[1:]):
+    reslt[pair] = 0
+
+for pair in zip(ids, ids[1:]):
+    reslt[pair] += 1
+
+return reslt
+```
+
+이후 `zip` 없이 인덱스로 인접 쌍을 만드는 방법과, 한 번의 순회로 끝내는 방법을 질문했다. 현재 코드는 다음과 같다.
+
+```python
+pair = {}
+for i in range(len(ids)-1):
+    target = (ids[i], ids[i+1])
+    if target not in pair:
+        pair[target] = 0
+    pair[target] += 1
+
+return pair
+```
+
+딕셔너리의 키는 중복되지 않으므로 별도의 유일한 쌍 목록을 만들 필요가 없었다. 처음 등장한 쌍만 초기화하고, 모든 등장에 대해 횟수를 증가시키면 된다.
+
+### 2.2. 최초 발견한 쌍을 왜 0으로 초기화하는가?
+
+처음 쌍을 발견했으니 `1`로 초기화해야 하는 것 아닌지 질문했다.
+
+```python
+if target not in pair:
+    pair[target] = 0
+pair[target] += 1
+```
+
+`+= 1`은 `if` 바깥에 있으므로 처음 발견했을 때도 실행된다.
+
+```text
+최초 발견: 키 생성 → 0으로 초기화 → 1 증가 → 횟수 1
+다시 발견: 초기화 생략 → 기존 횟수에 1 증가
+```
+
+이 구조에서 초기값을 `1`로 바꾸면 첫 등장부터 `2`로 집계된다. 초기화 한 줄만 보는 것이 아니라, 그 뒤에 실행되는 코드까지 따라가야 한다는 것을 배웠다.
+
+초기 두 번 순회 구현은 `TestGetPairCounts`의 테스트 3개가 통과했다. 현재 한 번 순회 구현의 결과는 최종 테스트에서 별도로 확인한다.
+
+## 3. TODO 3 — `BPETokenizer.train`
+
+### 3.1. `ids`와 `merges`의 역할 혼동
 
 #### 초기 코드
 
 ```python
-st = 0
-while st < len(token_ids):
-    self.input_ids = torch.tensor(token_ids[st:st+max_length])
-    self.target_ids = torch.tensor(
-        token_ids[st+stride:st+stride+max_length]
-    )
-    st += 1
+self.merges = merge_pair(ids, tok_pair, cur_id)
 ```
 
-각 반복에서 tensor를 직접 대입했다. 하지만 대입은 기존 리스트를 tensor로 교체하며, 다음 반복에서는 이전 샘플을 덮어쓴다.
+병합 결과를 `self.merges`에 저장했다. 하지만 `merge_pair`의 반환값은 병합에 사용한 쌍이 아니라, 병합 후의 토큰 ID 목록이다. 또한 원본 `ids`를 직접 수정하지 않는다.
+
+#### 중간 수정과 실패 로그
+
+```python
+new_ids = merge_pair(ids, tok_pair, cur_id)
+self.merges = new_ids
+ids = new_ids
+```
+
+이렇게 바꾸면 다음 반복에 사용할 `ids`는 갱신되지만, `self.merges`에는 여전히 잘못된 종류의 데이터가 들어간다.
+
+```text
+AssertionError: merge 순서가 다릅니다: [262, 104, 262, 101, 103].
+
+실제: [262, 104, 262, 101, 103]
+기대: [(101, 101), (101, 102), (260, 261)]
+```
+
+#### 현재 코드
+
+```python
+new_ids = merge_pair(ids, tok_pair, cur_id)
+self.merges.append(tok_pair)
+ids = new_ids
+```
+
+| 변수 | 담아야 하는 데이터 | 갱신 방식 |
+| --- | --- | --- |
+| `ids` | 현재 병합 상태의 토큰 ID 목록 | 새 목록으로 교체 |
+| `self.merges` | 병합에 사용한 ID 쌍의 순서 있는 기록 | 선택한 `tok_pair`를 누적 추가 |
+
+AI와의 문답으로 두 변수의 역할을 구분한 뒤, 요청에 따라 AI가 `self.merges = new_ids`를 `self.merges.append(tok_pair)`로 수정했다.
+
+### 3.2. 빈도 동률 처리
+
+#### 초기 코드
+
+```python
+tok_pair = max(counts, key=counts.get)
+```
+
+이 표현은 가장 높은 빈도의 value가 아니라, 그 빈도를 가진 key인 토큰 쌍을 반환한다. 다만 빈도가 같을 때 ID가 작은 쌍을 선택한다는 과제 규칙은 명시하지 않았다.
 
 #### 실패 로그
 
 ```text
-_ TestGPTDatasetV1.test_target_is_input_shifted_by_one _
+AssertionError: merge 순서가 다릅니다:
+[(101, 101), (260, 101), (261, 102)]
 
-> x, y = _ds(100, 8, 8)[0]
+기대:
+[(101, 101), (101, 102), (260, 261)]
 ```
 
-첫 샘플을 가져오는 과정에서 실패했다. AI가 “기존 리스트에 추가하는가, 변수 자체를 tensor로 교체하는가?”라고 질문했고, 각 샘플을 누적하려면 `append`가 필요하다고 답했다.
+첫 병합 후 `(260, 101)`과 `(101, 102)`의 빈도가 같았다. 과제에서는 첫 ID가 작은 `(101, 102)`를 선택해야 하지만, 기존 코드는 `(260, 101)`을 선택했다.
 
 #### 현재 코드
 
 ```python
-self.input_ids.append(torch.tensor(token_ids[st:st+max_length]))
-self.target_ids.append(torch.tensor(token_ids[st+1:st+1+max_length]))
+tok_pair = sorted(counts, key=lambda p: (-counts[p], p[0], p[1]))[0]
 ```
 
-초기 코드의 마지막 input 조각은 원소 하나만 남는다. 이 상태의 `self.input_ids[0]`은 길이 `max_length`인 샘플이 아니라 스칼라 tensor가 된다. 샘플 tensor 자체와, 여러 샘플을 담는 리스트를 구분해야 한다는 것을 배웠다.
+정렬 기준은 다음 순서로 적용된다.
 
-또한 `token_ids[99:107]`에서 범위 초과 오류가 난다고 생각했지만, Python 슬라이싱은 존재하는 부분만 반환한다. 오류가 없더라도 길이가 부족한 샘플이 만들어질 수 있었다.
+1. `-counts[p]`: 빈도가 높은 쌍 우선
+2. `p[0]`: 빈도가 같으면 첫 ID가 작은 쌍 우선
+3. `p[1]`: 첫 ID도 같으면 두 번째 ID가 작은 쌍 우선
 
-### 2.2. target 이동량과 stride 혼동
+`sorted`는 기본적으로 오름차순 정렬하므로 빈도에 음수를 붙였다. 정렬 결과의 첫 번째 원소가 원하는 쌍이다.
+
+AI에게 `sorted`와 `lambda` 문법을 설명받고, 이 방식으로 변경해 달라고 요청했다. 변경 후 다음 단일 테스트의 통과를 확인했다.
+
+```text
+tests/test_bpe.py::TestTrain::test_merges_match_hand_calculation PASSED
+1 passed
+```
+
+이 결과는 병합 순서 테스트 하나의 통과이며, 전체 BPE 테스트 통과를 의미하지는 않는다.
+
+### 3.3. 토큰 ID 덧셈과 bytes 연결 혼동
 
 #### 초기 코드
 
 ```python
-self.target_ids = torch.tensor(
-    token_ids[st+stride:st+stride+max_length]
-)
-st += 1
+tok_bytes = tok_pair[0] + tok_pair[1]
 ```
 
-AI가 `max_length=8`, `stride=4`일 때 target은 1과 4 중 어디서 시작해야 하는지 질문했다. 처음에는 target도 4부터 시작한다고 답했다.
+`tok_pair`에는 bytes가 아니라 정수 ID가 들어 있다. 따라서 `(101, 101)`을 선택하면 `b'aa'`가 아니라 `101 + 101 = 202`가 저장됐다.
 
-하지만 GPT의 학습 목표는 바로 다음 토큰을 예측하는 것이므로, target은 input보다 항상 한 칸 뒤에서 시작한다.
+#### 실패 로그
 
 ```text
-첫 샘플
-input:  [0, 1, 2, 3, 4, 5, 6, 7]
-target: [1, 2, 3, 4, 5, 6, 7, 8]
-
-stride=4인 다음 샘플
-input:  [4, 5, 6, 7, 8, 9, 10, 11]
-target: [5, 6, 7, 8, 9, 10, 11, 12]
+assert [t.id_to_token[i] for i in (260, 261, 262)] == [b"aa", b"ab", b"aaab"]
+AssertionError: assert [202, 203, 521] == [b'aa', b'ab', b'aaab']
+At index 0 diff: 202 != b'aa'
 ```
+
+병합 순서가 맞더라도, 새 토큰에 등록한 값의 타입과 내용은 틀릴 수 있었다.
 
 #### 현재 코드
 
 ```python
-self.target_ids.append(torch.tensor(token_ids[st+1:st+1+max_length]))
-st += stride
+tok_bytes = self.id_to_token[tok_pair[0]] + self.id_to_token[tok_pair[1]]
+self.token_to_id[tok_bytes] = cur_id
+self.id_to_token[cur_id] = tok_bytes
 ```
 
-- target의 한 칸 이동: 다음 토큰 예측이라는 학습 목표
-- stride: 다음 샘플 시작점까지 이동하는 거리
-
-AI와의 문답으로 두 이동량의 역할을 구분한 뒤, target 시작점을 `st + 1`로 바꾸고 다음 샘플로 이동할 때는 `stride`를 적용했다.
-
-### 2.3. 테스트 통과 후 발견한 종료 조건 오류
-
-#### 중간 수정 코드
-
-앞선 내용을 수정한 뒤 제공된 Dataset 테스트가 통과했다. 당시 종료 조건은 다음과 같았다.
-
-```python
-while st < len(token_ids):
-    if len(token_ids) == max_length:
-        break
-    if st > len(token_ids) - stride:
-        break
-```
-
-AI에게 현재 코드를 직접 읽도록 요청했고, 코드 검토에서 종료 기준에 문제가 남아 있음을 발견했다.
-
-샘플의 길이를 보장해야 하는데, 이동 간격인 `stride`를 종료 기준에 사용한 것이다.
-
-<b>반례</b>
-
-토큰 10개, `max_length=8`, `stride=2`인 경우를 확인했다.
+먼저 각 ID가 가리키는 bytes를 조회한 뒤, 두 bytes를 연결해야 한다.
 
 ```text
-st=2에서도 기존 종료 조건을 통과한다.
-
-input:  token_ids[2:10] → 8개
-target: token_ids[3:11] → 7개
+ID 덧셈:    101 + 101 = 202
+bytes 연결: b'a' + b'a' = b'aa'
 ```
 
-슬라이싱은 범위를 넘어도 오류를 내지 않으므로, 길이가 부족한 target이 저장될 수 있었다.
+AI가 실패 로그를 바탕으로 ID와 bytes의 차이를 설명하고, 어느 딕셔너리로 조회해야 하는지 질문했다. 현재 소스에는 bytes를 조회해 연결하는 코드가 반영되어 있다. 이 수정 이후의 전체 테스트 통과 여부는 별도로 확인해야 한다.
 
-#### 현재 코드
+## 4. 최종 검증 및 AI 활용 기록
 
-target의 마지막 인덱스는 `st + max_length`다. 이 인덱스의 토큰이 존재해야 하므로, AI에게 다음 조건을 제안받아 반영했다.
-
-```python
-st = 0
-while st + max_length < len(token_ids):
-    self.input_ids.append(torch.tensor(token_ids[st:st+max_length]))
-    self.target_ids.append(torch.tensor(token_ids[st+1:st+1+max_length]))
-    st += stride
-```
-
-이 조건으로 기존의 두 `break` 조건을 대체했다. `stride`는 시작점 이동에만 사용한다.
-
-제공 테스트를 통과했다고 모든 입력에서 올바른 것은 아니라는 것을 배웠다. `stride`와 `max_length`가 다른 작은 반례로 경계 조건을 확인해야 한다.
-
-## 3. 최종 검증 및 AI 활용 기록
-
-- 샘플 누적, target 이동량, stride 적용을 수정한 뒤 제공 테스트 통과를 확인했다.
-- 정답 구현 대신 질문을 통한 디버깅을 요청했다.
-- 대입과 누적의 차이, 슬라이싱 동작, target 이동량과 stride의 차이를 설명받고 직접 코드를 수정했다.
-- 이후 AI의 코드 검토로 종료 조건의 추가 오류를 발견했다.
-- 종료 조건은 AI에게 구체적인 코드 제안을 받아 반영했다.
-- 문서 작성 시 종료 조건 수정 후의 테스트는 다시 실행하지 않았으므로, 현재 코드의 최종 결과는 아래 명령으로 확인하여 추가 기록한다.
+- AI의 설명뿐 아니라 코드 작성·수정 도움도 받았다.
+- TODO 1의 초기 두 번 순회 구현, 인덱스 기반 한 번 순회 예시를 제공받았다.
+- TODO 3의 `self.merges.append(tok_pair)` 변경과 동률 처리 정렬식 변경은 요청에 따라 AI가 직접 반영했다.
+- 토큰 ID와 bytes의 차이는 실패 로그와 작은 예시로 확인했다.
+- 이 문서 작성 시 전체 테스트를 다시 실행하지 않았으므로, 현재 코드의 최종 결과는 아래 명령으로 확인하여 추가 기록한다.
 
 ```bash
-python -m pytest tests/test_dataset.py -v
+python -m pytest tests/test_bpe.py -v
 ```
-
-추가로 토큰 10개, `max_length=8`, `stride=2`에서 샘플이 하나만 생성되고, input과 target의 길이가 모두 8인지 확인한다.
 
 과제의 AI 활용 기록은 `REPORT.md`에도 반영한다.
