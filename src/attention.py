@@ -30,6 +30,7 @@ class MultiHeadAttention(nn.Module):
         self.out_proj = nn.Linear(d_out, d_out)
         self.dropout = nn.Dropout(dropout)
         # 미래 위치(대각선 위쪽)가 1인 상삼각 행렬. 대각선(자기 자신)은 가리지 않습니다.
+        # buffer 가 있는 이유? 
         self.register_buffer(
             "mask", torch.triu(torch.ones(context_length, context_length), diagonal=1))
 
@@ -63,4 +64,42 @@ class MultiHeadAttention(nn.Module):
         - 결합할 때 축을 바꾼 뒤 바로 view              -> RuntimeError (memory layout 문제)
         - self.dropout을 넘기지 않음                   -> attention dropout 테스트 실패
         """
-        raise NotImplementedError("MultiHeadAttention.forward를 구현하세요.")
+        B, T, _ = x.shape
+        H, D = self.num_heads, self.head_dim
+
+        queries = self.W_query(x)
+        keys = self.W_key(x)
+        values = self.W_value(x)
+
+        # 1.1 헤드 나누기: (B, T, d_out) -> (B, T, H, D)
+        queries = queries.view(B, T, H, D)
+        keys = keys.view(B, T, H, D)
+        values = values.view(B, T, H, D)
+
+        # 1.2 transpose: (B, T, H, D) -> (B, H, T, D)
+        ## 1번째 인덱스 축과 2번째 인덱스를 바꾸기 
+        queries = queries.transpose(1, 2)
+        keys = keys.transpose(1, 2)
+        values = values.transpose(1, 2)
+
+        # 2. causal masking 
+        mask = None
+        if (causal_mask) : 
+            t = x.shape[1]
+            mask = self.mask[:t, :t].bool() # 마스킹 범위 지정 
+
+        # 3. scaled dot product 
+        context_vec, attn_weights = scaled_dot_product_attention(queries, keys, values, mask=mask, dropout=self.dropout)
+
+        # 3.1 retransposing: (B, H, T, D) -> (B, T, H, D)
+        context_vec = context_vec.transpose(1, 2)
+
+        # 4. context vector unpack & merge: (B, T, H, D) -> (B, T, d_out)
+        context_vec = context_vec.contiguous().view(B, T, self.d_out)
+
+        # 5. projection: shape은 유지하고 head들의 정보를 섞습니다.
+        context_vec = self.out_proj(context_vec)
+
+        if return_attention_weights:
+            return context_vec, attn_weights
+        return context_vec
