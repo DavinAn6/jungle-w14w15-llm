@@ -37,7 +37,11 @@ class LayerNorm(nn.Module):
         - 분산은 unbiased=False (편향 분산)를 씁니다. nn.LayerNorm과 수치를 맞추기 위함입니다.
         - `return x`로 두면 shape 테스트는 통과하지만 평균/표준편차 테스트에서 잡힙니다.
         """
-        raise NotImplementedError("LayerNorm.forward를 구현하세요.")
+        mean = x.mean(dim = -1, keepdim = True)
+        var = x.var(dim = -1, keepdim = True, unbiased = False)
+        normalized = (x - mean) / torch.sqrt(var + self.eps)
+
+        return normalized * self.scale + self.shift
 
 
 class GELU(nn.Module):
@@ -57,7 +61,11 @@ class FeedForward(nn.Module):
         #
         # 각 token 벡터를 독립적으로 4배 크기로 확장하고, 비선형 변환한 뒤, 원래 크기로 줄입니다.
         # 활성화 함수를 빼면 두 Linear가 하나의 선형 변환이 되어 비선형성 테스트에서 잡힙니다.
-        raise NotImplementedError("FeedForward.__init__에서 self.layers를 정의하세요.")
+        self.layers = nn.Sequential(
+            nn.Linear(cfg["emb_dim"], 4 * cfg["emb_dim"]),
+            GELU(),
+            nn.Linear(4 * cfg["emb_dim"], cfg["emb_dim"])
+        )
 
     def forward(self, x):
         return self.layers(x)
@@ -85,7 +93,19 @@ class TransformerBlock(nn.Module):
         각 경로에 들어가기 직전의 x를 shortcut으로 보관했다가 마지막에 더합니다.
         shortcut을 빼도 shape 테스트는 통과하지만 residual 테스트에서 잡힙니다.
         """
-        raise NotImplementedError("TransformerBlock.forward를 구현하세요.")
+        shortcut = x  # 블록의 입력을 어텐션 경로의 잔차로 보관한다.
+        # 각 줄은 직전 단계의 x를 읽어 새 결과를 x에 담는다. shortcut은 처음 입력을 가리킨다.
+        x = self.norm1(x)
+        x = self.att(x)
+        x = self.drop_shortcut(x)
+        x = x + shortcut  # 변환 결과를 원래 입력에 더해 다음 경로의 입력을 만든다.
+
+        shortcut = x  # 이번에는 어텐션을 거쳐 갱신된 입력을 FFN의 잔차로 보관한다.
+        x = self.norm2(x)
+        x = self.ff(x)  # 정규화한 x를 FeedForward에 넘긴다.
+        x = self.drop_shortcut(x)  # 변환한 경로에만 드롭아웃을 적용한다.
+
+        return x + shortcut  # 정규화 전에 보관한 입력을 마지막에 더한다.
 
 
 class GPTModel(nn.Module):
