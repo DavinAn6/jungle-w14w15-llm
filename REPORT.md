@@ -4,13 +4,15 @@
 - Smoke·Light·Basic에서 text generation과 sentiment classification 실행
 - Basic pretraining 연장 후 validation loss 감소
 - Classification train data 2배 확대 후 accuracy 차이는 리뷰 2개로, 확대 효과는 확인되지 않음
+- Basic classification 원인 진단: 전체 fine-tuning과 pretraining 8 epoch 적용 후 validation accuracy 59.46% → 67.17% (seed 3개 평균)
+- Pretraining 8 epoch 이후 validation loss 정체. 현재 backbone의 한계는 pretraining data 양으로 판단
 - 실행 근거 [노트북](gpt-lab.ipynb) · 전체 출력과 구현 상세 `04 GPT — 진행 상황과 작업 기록.md`
 
 ## 0. 반·팀원
 
 | 반 | 팀명 | 팀원 | 구현·리뷰 방식 |
 |---|---|---|---|
-| | | | |
+| 302 | 2팀 | 안다빈, 정승영, 정승수 | LMS 기준 Day별 구현, 대면 코어타임으로 리뷰 |
 
 ## 1. 전체 흐름
 
@@ -170,6 +172,7 @@ Pretrained checkpoint
 |---|---|---|---|
 | Pretraining 2 → 4 epoch | Pretraining을 더 하면 validation loss와 generation 반복이 줄어드는지 | Epoch 2 → 4 (optimizer steps 784 → 1,568) | Train data, vocabulary, batch size, learning rate, seed 42 |
 | Classification train 리뷰 4,000 → 8,000개 | Fine-tuning data를 늘리면 validation accuracy가 오르는지 | Train 리뷰 수 (optimizer steps 750 → 1,500) | 시작 checkpoint(Basic 2 epoch), epoch 3, seed, learning rate, batch size, validation 리뷰 800개 |
+| Classification 원인 진단 | Accuracy가 낮은 원인이 backbone 품질인지, 학습 가능한 범위인지 | Backbone checkpoint(2·4·8·12·16 epoch), freeze 범위, learning rate, seed | Train 리뷰 앞 4,000개, epoch 3, batch size, validation 리뷰 800개 |
 
 #### Pretraining 2 → 4 epoch
 
@@ -211,6 +214,65 @@ Pretrained checkpoint
 - 리뷰 확대와 함께 optimizer steps도 증가. Accuracy 소폭 상승 및 loss 소폭 증가. [후속 실험 로그](gpt-lab.ipynb)
 - 예측 변화는 오답 → 정답 102개, 정답 → 오답 100개. 순증 2개로, 이번 설정에서 data 확대 효과는 확인되지 않음.
 
+#### Classification 원인 진단
+
+**배경.** 같은 train 리뷰 4,000개로 TF-IDF(글자 n-gram) + logistic regression을 학습하면 validation accuracy 78.2%, train accuracy 약 93%. 이 수치는 외부 리뷰어가 과제 스크립트로 같은 data 분할을 재현해 측정한 값이며 노트북에는 포함되지 않음. 리뷰 text에 감성을 가를 정보는 충분하지만 Basic classifier(59.50%)는 train data에서도 낮은 accuracy를 보여 underfitting으로 판단. Validation loss 0.6905도 두 class를 반반으로 찍을 때의 loss(`ln 2 ≈ 0.693`)에 근접.
+
+**가설과 실험.**
+
+| 가설 | 의미 | 확인 실험 |
+|---|---|---|
+| A. Backbone 품질 | Freeze된 앞쪽 block이 만드는 벡터에 감성 정보가 부족 | 더 오래 pretraining한 checkpoint로 교체 (시나리오 4, 7) |
+| B. 학습 범위 | 벡터는 쓸 만하지만 학습 가능한 parameter가 너무 적음 | Freeze를 풀고 전체 fine-tuning (시나리오 5) |
+
+- 전체 fine-tuning은 노트북 실험 셀에서 `prepare_for_classification` 호출 뒤 모든 parameter를 다시 학습 가능하게 설정. 과제 함수는 변경하지 않음.
+- Validation 800개에서 accuracy 60% 근처의 표준오차는 약 1.7%p. 그래서 seed 하나짜리 비교는 같은 리뷰에서 예측이 바뀐 수(오답 → 정답, 정답 → 오답)로 McNemar 검정(연속성 보정)을 함께 확인. p 값은 노트북 출력의 예측 변화 수로 별도 계산. 최종 비교는 seed 42, 0, 1 세 개의 평균 사용.
+
+**Seed 42 단일 비교 (시나리오 4, 5).** 기준은 Basic 2 epoch backbone, 마지막 block·`final_norm`·head만 학습, learning rate `5e-4`.
+
+| 설정 | Trainable parameters | Validation accuracy | Validation loss | 오답 → 정답 / 정답 → 오답 | McNemar p |
+|---|---:|---:|---:|---:|---:|
+| 기준 (2 epoch, 마지막 block) | 445,058 | 59.50% | 0.6905 | — | — |
+| A. 4 epoch backbone | 445,058 | 63.00% (+3.50%p) | 0.6705 | 103 / 75 | ≈ 0.04 |
+| B. 전체 fine-tuning, lr `5e-4` | 2,378,498 | 65.25% (+5.75%p) | 0.6336 | 145 / 99 | ≈ 0.004 |
+| B. 전체 fine-tuning, lr `1e-4` | 2,378,498 | 63.12% (+3.62%p) | 0.6673 | 96 / 67 | ≈ 0.03 |
+
+- A와 B 모두 accuracy 상승으로, 두 원인이 함께 존재한다고 판단.
+- 전체 fine-tuning에서 learning rate를 `1e-4`로 낮추면 `5e-4`보다 낮음. 750 steps 안에서 학습이 덜 진행된 결과로 추정.
+
+**Seed 3개 평균 (시나리오 6, 7-2).** A와 B를 함께 적용하고, pretraining을 16 epoch까지 연장. 모든 행이 전체 fine-tuning, lr `5e-4` (첫 행 제외).
+
+| 설정 | Validation accuracy 평균 | Seed별 (42 / 0 / 1) | Classification validation loss 평균 |
+|---|---:|---|---:|
+| 기준 (2 epoch, 마지막 block) | 59.46% | 59.50 / 59.88 / 59.00% | 0.6898 |
+| 4 epoch + 전체 fine-tuning | 65.04% | 64.75 / 63.62 / 66.75% | 0.6544 |
+| 8 epoch + 전체 fine-tuning | **67.17%** | 66.75 / 67.12 / 67.62% | 0.6621 |
+| 12 epoch + 전체 fine-tuning | 64.92% | 63.50 / 64.62 / 66.62% | 0.6852 |
+| 16 epoch + 전체 fine-tuning | 66.42% | 66.62 / 66.12 / 66.50% | 0.7154 |
+
+- 최고 설정은 8 epoch + 전체 fine-tuning으로 기준 대비 +7.71%p. Seed 3개 모두 66.75% 이상.
+- Seed 42에서 4 epoch + 전체 fine-tuning(64.75%)은 2 epoch + 전체 fine-tuning(65.25%)과 비슷. 전체 fine-tuning 적용 후에는 pretraining 2 → 4 epoch의 추가 효과가 확인되지 않음.
+- 12·16 epoch는 accuracy가 더 오르지 않고 classification validation loss는 증가.
+
+**Pretraining 4 → 16 epoch (시나리오 7).** 4 epoch checkpoint의 model과 AdamW 상태를 복원해 4 epoch씩 이어서 학습. 같은 training data, batch size, learning rate, seed 42.
+
+| Pretraining | 누적 optimizer steps | Train loss (10 batches) | Validation loss (10 batches) | 전체 validation loss |
+|---|---:|---:|---:|---:|
+| 4 epoch | 1,568 | — | — | 5.7354 |
+| 8 epoch | 3,136 | 5.182 | 5.537 | 5.4984 |
+| 12 epoch | 4,704 | 4.931 | 5.482 | 5.4598 |
+| 16 epoch | 6,272 | 4.725 | 5.472 | 5.4522 |
+
+- Train·validation loss (10 batches)는 각 구간 마지막 정기 평가 값. 전체 validation loss는 LM validation data 전체(target tokens 71,296)에서 계산.
+- 8 epoch 이후 train loss는 계속 감소하지만 validation loss는 거의 정체. 같은 training text를 반복 학습하며 일반화보다 암기가 진행되는 상태.
+- 따라서 현재 Basic backbone의 한계는 block 수보다 pretraining data 양으로 판단. 같은 data로 block을 늘리면 암기만 빨라질 가능성이 큼 (추정, 미검증).
+
+**결론.**
+- Basic classification이 낮았던 원인은 backbone 품질과 학습 가능한 범위 두 가지. 전체 fine-tuning과 pretraining 8 epoch로 59.46% → 67.17%.
+- TF-IDF(78.2%)와의 차이는 약 11%p 남음. 더 줄이려면 pretraining data 확대가 필요하지만, 현재 150만 자 encoding에도 약 7분이 걸려 이번 과제에서는 진행하지 않음.
+- 확인하지 않은 원인 후보는 마지막 non-pad 위치만 읽는 방식. 작은 GPT의 마지막 위치 벡터는 next-token 예측 정보 위주일 수 있으나, 과제 요구사항과 달라 실험하지 않음.
+- 실행 로그는 [노트북](gpt-lab.ipynb)의 시나리오 4~7. 추가 checkpoint는 `data/basic_ckpt_{8,12,16}epochs.pth`.
+
 ## 5. 오류와 해결
 
 | 증상 | 재현 조건 | 원인과 확인 |
@@ -231,4 +293,5 @@ Pretrained checkpoint
 - 미래 token 교체 실험으로 causal mask 검증
 - Tiny-batch overfit으로 학습 경로 확인
 - Pretraining loss 감소 후에도 prompt에 따라 다른 generation 반복 양상
-- 후속 검증 과제는 동일한 fine-tuning 설정에서 pretraining 연장에 따른 validation accuracy 변화 확인
+- Pretraining 연장에 따른 validation accuracy 변화 확인. 8 epoch까지 개선, 이후 data 양이 한계
+- 단일 seed 비교는 validation 800개에서 오차가 커서 seed 여러 개와 예측 변화 수로 함께 판단

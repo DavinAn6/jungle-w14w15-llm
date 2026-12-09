@@ -20,7 +20,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import Dataset
 
-
+## NSMC 원본 TSV 파일을 감성 분류용 Dataset으로 변환하는 함수
 def make_sentiment_dataset(train_tsv_path, test_tsv_path=None, val_ratio=0.08,
                            seed=42, output_dir=None):
     def read(p):
@@ -47,6 +47,7 @@ def make_sentiment_dataset(train_tsv_path, test_tsv_path=None, val_ratio=0.08,
     return train, val, test
 
 
+## 감성 분류용 JSONL 파일을 읽어 Python 리스트로 변환하는 함수
 def load_sentiment_jsonl(path, limit=None):
     """download_data.py가 만든 data/nsmc_sentiment_*.jsonl을 읽습니다."""
     rows = []
@@ -118,7 +119,6 @@ def prepare_for_classification(model, num_classes=2):
     """
 
     #! [1] Parameter Freezing
-
     ## 기존 GPTModel의 모든 parameter를 동결
     ## requires_grad=False : 해당 parameter의 gradient를 계산하지 않음
     ## NOTE : 동결된 parameter도 forward 계산에는 그대로 사용됨
@@ -126,38 +126,34 @@ def prepare_for_classification(model, num_classes=2):
         param.requires_grad = False
 
     #! [2] Classification Head 교체
-
     ## 기존 out_head의 입력 feature 개수(embedding dimension)를 가져옴
     ## nn.Linear의 in_features 속성에는 입력 차원의 크기가 저장되어 있음
     emb_dim = model.out_head.in_features
 
     ## 기존 out_head가 위치한 device와 자료형을 확인
+    ## emb_dim, device, dtype을 가져와야 새로운 Classification Head를 생성할 때 기존 Backbone과 호환됨
     device = model.out_head.weight.device
     dtype = model.out_head.weight.dtype
-
+    
     ## 기존 Language Model Head를 새로운 Classification Head로 교체
     ## Linear(C, V) → Linear(C, num_classes)
     ## 새로 생성한 Linear의 parameter는 기본적으로 requires_grad=True
     ## device와 dtype을 기존 모델에 맞춰 CPU/GPU 및 자료형 불일치 방지
-    model.out_head = nn.Linear(
-        emb_dim, num_classes, device=device, dtype=dtype
-    )
+    model.out_head = nn.Linear(emb_dim, num_classes, device=device, dtype=dtype)
 
     #! [3] 일부 Layer 동결 해제
-
     ## 마지막 TransformerBlock을 다시 학습 가능하도록 설정
     ## trf_blocks[-1] : 전체 TransformerBlock 중 마지막 Block에 접근
-    ## 기존 token representation을 감성 분류에 적합하도록 조정
+    ## 기존 token representation을 감성 분류에 적합하도록 조정하기 위해 동결 해제
     for param in model.trf_blocks[-1].parameters():
         param.requires_grad = True
 
     ## Classification Head 직전의 Final LayerNorm도 학습 가능하도록 설정
-    ## LayerNorm의 scale과 shift를 감성 분류에 맞게 조정
+    ## LayerNorm의 scale과 shift를 감성 분류에 맞게 조정하기 위해 동결 해제
     for param in model.final_norm.parameters():
         param.requires_grad = True
 
     #! [4] 변경된 Classification Model 반환
-
     ## 새로운 model 객체를 만드는 것이 아니라 기존 model 자체를 변경
     return model
 
@@ -168,7 +164,7 @@ def last_token_logits(model, input_batch, pad_token_id=0):
     TODO 2 : 각 샘플의 마지막 유효(non-pad) 위치의 logits를 반환합니다.
 
             단계                                          기대 shape
-        1) model 출력                                    logits  (B, T, num_classes)
+        1) model 출력                                  logits  (B, T, num_classes)
         2) 샘플마다 padding이 아닌 마지막 유효 위치        last    (B,)
            padding은 문장 오른쪽에 붙어 있습니다.
            모든 token이 pad인 샘플은 위치 0을 사용합니다.
@@ -203,38 +199,31 @@ def last_token_logits(model, input_batch, pad_token_id=0):
     """
 
     #! [1] GPTModel forward
-
     ## 모든 Batch의 모든 token 위치에 대한 Classification Logits 계산
     ## (B, T) → (B, T, num_classes)
     ## 감성 분류에서는 num_classes=2 (부정, 긍정)
     logits = model(input_batch)
 
     #! [2] Non-pad mask 생성 및 유효 token 개수 계산
-
     ## 각 tokenID가 pad_token_id와 다른지 비교하여 Boolean Tensor 생성
     ## 실제 token 위치는 True, padding 위치는 False (B, T)
-    ## 예시 : [42, 65, 91, 0, 0] → [True, True, True, False, False]
-    non_pad_mask = input_batch != pad_token_id
+    non_pad_mask = (input_batch != pad_token_id)
 
     ## Sequence dimension(dim=1)을 기준으로 True의 개수를 합산
-    ## Boolean Tensor를 sum하면 True는 1, False는 0으로 계산됨
     ## 각 리뷰의 유효 token 개수를 구함 (B, T) → (B,)
     valid_lengths = non_pad_mask.sum(dim=1)
 
     #! [3] 마지막 유효 token의 position index 계산
-
-    ## position index는 0부터 시작하므로 유효 token 개수에서 1을 뺌
     ## Right Padding이므로 유효 token 개수 - 1 = 마지막 유효 token 위치
-    ## 예시 : 유효 token 3개 → 마지막 유효 token의 index는 2
     last_token_indices = valid_lengths - 1
 
+    #! 엣지케이스
     ## 모든 token이 padding이면 valid_lengths=0이므로 index가 -1이 됨
     ## torch.clamp(min=0) : 0보다 작은 값을 0으로 보정
     ## 과제 요구사항에 따라 모든 token이 pad인 샘플은 위치 0을 사용
     last_token_indices = last_token_indices.clamp(min=0)
 
     #! [4] Batch별 마지막 유효 위치의 logits 추출
-
     ## input_batch.shape[0] : Batch size
     batch_size = input_batch.shape[0]
 
@@ -249,10 +238,6 @@ def last_token_logits(model, input_batch, pad_token_id=0):
     classification_logits = logits[batch_indices, last_token_indices, :]
 
     #! [5] Classification Logits 반환
-
-    ## Softmax나 Argmax를 적용하지 않은 Raw Logits 반환
-    ## 이후 calc_loss_batch에서는 Cross Entropy Loss 계산에 사용하고
-    ## calc_accuracy_loader, classify_review에서는 Class 예측에 사용
     return classification_logits
 
 
