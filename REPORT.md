@@ -3,7 +3,7 @@
 - NSMC 리뷰 기반 GPT 학습
 - Smoke·Light·Basic에서 text generation과 sentiment classification 실행
 - Basic pretraining 연장 후 validation loss 감소
-- Classification train data 확대 후 accuracy 소폭 상승
+- Classification train data 2배 확대 후 accuracy 차이는 리뷰 2개로, 확대 효과는 확인되지 않음
 - 실행 근거 [노트북](gpt-lab.ipynb) · 전체 출력과 구현 상세 `04 GPT — 진행 상황과 작업 기록.md`
 
 ## 0. 반·팀원
@@ -15,14 +15,15 @@
 ## 1. 전체 흐름
 
 ```text
-NSMC 리뷰 → Byte-level BPE → Next-token Dataset
-         → Embedding → Causal attention + FeedForward → GPT logits
-           ├─ Pretraining → 전체 위치의 next-token loss
-           ├─ Text generation → 마지막 위치에서 예측한 token 추가
-           └─ Sentiment classification → head를 교체해 긍정·부정 예측
-```
+Pretraining
+  NSMC 리뷰 → Byte-level BPE → Next-token Dataset (input, target)
+  input → Token + position embedding → Causal Transformer blocks → LM head → logits
+  logits + target → Next-token loss → Parameter update → Checkpoint
 
-- Generation과 classification에 동일한 pretrained checkpoint 사용
+Pretrained checkpoint
+  ├─ Text generation → Prompt → GPT + LM head → 마지막 위치의 token 선택·추가
+  └─ Sentiment classification → 리뷰 → GPT + classification head → 마지막 non-pad 위치에서 분류
+```
 
 - Smoke tensor trace의 입력 조건은 batch size 2, sequence length 8.
 
@@ -42,6 +43,7 @@ NSMC 리뷰 → Byte-level BPE → Next-token Dataset
 - Causal mask로 현재·이전 token만 참조하도록 제한
 - Multi-head attention에서 `view → transpose` 순서로 head 분리
 - Transformer block의 attention과 FeedForward에 pre-LayerNorm과 residual connection 적용
+- Attention은 token 사이의 정보를 결합하고, FeedForward는 각 token을 독립적으로 변환
 - `calc_loss_batch`에서 batch와 sequence axis를 펼친 뒤 logits와 target을 `F.cross_entropy`에 전달
 - Classification fine-tuning에서 새 head, 마지막 Transformer block, `final_norm`을 제외한 parameter freeze
 - Classification 예측에 마지막 non-pad 위치의 logits 사용
@@ -54,7 +56,7 @@ NSMC 리뷰 → Byte-level BPE → Next-token Dataset
 | Initial loss | 6.012 · 기준 `ln(300) ≈ 5.704` | 균등 예측 기준에 가까운 initial loss 확인 |
 | Causal mask | 미래 위치 weights = 0 | 미래 token 변경 후 이전 위치의 출력 일치 확인 |
 | Tiny-batch overfit | 5.674 → 0.0030 · 200 steps | 한 batch로 forward부터 optimizer까지 동작 확인 |
-| Greedy generation | Prompt 4 tokens → 전체 44 tokens | Context length 안에서 다음 token을 계속 추가 |
+| Greedy generation | Prompt 4 tokens → 전체 44 tokens | 매 step에서 최근 최대 32 tokens만 model에 입력 |
 
 ### Day별 test
 
@@ -99,6 +101,7 @@ NSMC 리뷰 → Byte-level BPE → Next-token Dataset
 
 - Loss 기록 범위는 첫 update 직후부터 마지막 정기 evaluation까지.
 - Vocabulary size 차이를 고려해 각 run 내 loss 추세 비교.
+- Basic loss가 Light보다 큰 원인은 높은 균등 예측 기준선(`ln(3000) ≈ 8.0` vs `ln(1000) ≈ 6.9`)과 token당 더 많은 글자 수. 기준선 대비 감소폭은 2 epoch에서 비슷(약 1.2 vs 1.3)하고 4 epoch에서 약 2.3.
 
 ![Smoke pretraining loss. Step 0~60의 train·validation loss](images/loss_smoke.png)
 
@@ -115,6 +118,8 @@ NSMC 리뷰 → Byte-level BPE → Next-token Dataset
 | Smoke | `이 영화는� �������� ��� ������ …` | Prompt 복원, 생성 구간에 `�` 다수 출현 |
 | Light | `이 영화는건가 있는건다... 이 있는건지이 있는 99. 90년 정말 정말 정말 …` | 리뷰 표현 등장과 단어 반복 |
 | Basic | `이 영화는 나서 이러운영화.. 이러운건이 가는 드라마 …` | 리뷰 표현 등장, 문장 연결은 어색함 |
+
+- `�`는 한국어 한 글자(UTF-8 3 bytes)의 일부 byte만 담은 token이 이어지지 못해 decode에 실패한 자리. Vocab 300인 Smoke는 token 대부분이 단일 byte라 빈번하고, Basic greedy 출력에서는 0개.
 
 #### Basic의 generation 방식 비교
 
@@ -140,7 +145,8 @@ NSMC 리뷰 → Byte-level BPE → Next-token Dataset
 
 #### Loss와 accuracy
 
-- 마지막 epoch의 train 리뷰 80개와 validation 리뷰 앞 320개에서 accuracy 계산.
+- Loss는 50 steps 간격으로 train·validation 각각 5 batches 평가.
+- Accuracy는 마지막 epoch의 train 리뷰 80개와 validation 리뷰 앞 320개에서 계산.
 
 | Backbone | Train loss 처음 → 마지막 | Validation loss 처음 → 마지막 | Train accuracy | Validation accuracy |
 |---|---:|---:|---:|---:|
@@ -160,9 +166,21 @@ NSMC 리뷰 → Byte-level BPE → Next-token Dataset
 
 ### 4.4 Basic 후속 실험
 
+| 실험 | 확인할 질문 | 바꾼 것 | 고정한 것 |
+|---|---|---|---|
+| Pretraining 2 → 4 epoch | Pretraining을 더 하면 validation loss와 generation 반복이 줄어드는지 | Epoch 2 → 4 (optimizer steps 784 → 1,568) | Train data, vocabulary, batch size, learning rate, seed 42 |
+| Classification train 리뷰 4,000 → 8,000개 | Fine-tuning data를 늘리면 validation accuracy가 오르는지 | Train 리뷰 수 (optimizer steps 750 → 1,500) | 시작 checkpoint(Basic 2 epoch), epoch 3, seed, learning rate, batch size, validation 리뷰 800개 |
+
 #### Pretraining 2 → 4 epoch
 
-- 기존 checkpoint의 model weights와 AdamW 상태를 복원해 추가 학습. 동일 LM validation data 전체에서 평가.
+- 기존 checkpoint의 model weights와 AdamW 상태를 복원해 추가 학습.
+- 4.1절의 Basic 마지막 loss는 step 600에서 평가한 validation 10 batches 기준. 이 표는 각 epoch의 최종 checkpoint를 동일 LM validation data 전체에서 평가한 결과.
+- 결과: Validation loss 0.64 감소, prompt 3개 중 2개에서 반복 감소.
+
+![Basic pretraining 2 → 4 epoch loss. 누적 step 0~1,568의 train·validation loss와 checkpoint별 전체 validation loss](images/loss_basic_4epochs.png)
+
+- 선은 10 batches 기준 정기 평가, 검은 점은 checkpoint의 전체 validation 평가. 점선은 2 epoch checkpoint에서 재개한 지점.
+- 4 epoch 끝까지 loss 감소가 이어져 2 epoch 시점의 Basic은 학습 부족 상태로 판단.
 
 | Pretraining | 누적 optimizer steps | Validation samples / target tokens | Validation loss |
 |---|---:|---:|---:|
@@ -181,6 +199,8 @@ NSMC 리뷰 → Byte-level BPE → Next-token Dataset
 #### Classification train 리뷰 4,000 → 8,000개
 
 - 동일 Basic 2 epoch checkpoint에서 각각 시작해 같은 validation 리뷰 800개에서 평가.
+- 8,000개는 baseline의 앞 4,000개를 포함. Validation 800개는 부정 414 · 긍정 386으로, 한 class만 예측하는 기준 accuracy는 51.75%.
+- 결과: 두 classifier 모두 기준 accuracy보다 약 8%p 높고, 서로의 차이는 리뷰 2개.
 
 | Train 리뷰 | Optimizer steps | Validation 정답 | Validation accuracy | Validation loss |
 |---|---:|---:|---:|---:|
@@ -189,6 +209,7 @@ NSMC 리뷰 → Byte-level BPE → Next-token Dataset
 | 차이 | +750 | +2 | +0.25%p | +0.0033 |
 
 - 리뷰 확대와 함께 optimizer steps도 증가. Accuracy 소폭 상승 및 loss 소폭 증가. [후속 실험 로그](gpt-lab.ipynb)
+- 예측 변화는 오답 → 정답 102개, 정답 → 오답 100개. 순증 2개로, 이번 설정에서 data 확대 효과는 확인되지 않음.
 
 ## 5. 오류와 해결
 
