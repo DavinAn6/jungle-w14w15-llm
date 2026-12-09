@@ -39,8 +39,12 @@ def calc_loss_batch(input_batch, target_batch, model, device):
     검증 팁: 학습 전 loss는 ln(vocab_size)에 가까워야 합니다.
              vocab_size=200이면 ln(200) ≈ 5.3. 크게 다르면 펼치는 순서를 의심하세요.
     """
-    input_batch, target_batch = input_batch.to(device), target_batch.to(device)
-    raise NotImplementedError("calc_loss_batch를 구현하세요.")
+    input_batch, target_batch = input_batch.to(device), target_batch.to(device)  # 입력과 정답을 모델 장치에 맞춘다.
+    logits = model(input_batch)  # 각 위치의 후보 점수를 구한다. (B, T, V)
+    flat_logits = logits.flatten(0, 1)  # B와 T를 합친다. 한 행이 채점할 위치 하나다. (B*T, V)
+    flat_target = target_batch.flatten()  # 정답 ID를 점수표와 같은 위치 순서로 펼친다. (B*T,)
+
+    return torch.nn.functional.cross_entropy(flat_logits, flat_target)  # 원래 점수와 정답 ID로 평균 손실을 구한다.
 
 
 def calc_loss_loader(data_loader, model, device, num_batches=None):
