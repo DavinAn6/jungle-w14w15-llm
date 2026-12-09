@@ -136,7 +136,29 @@ class GPTModel(nn.Module):
         - 위치 인덱스는 0..T-1입니다. 입력과 같은 device에 만들어야 GPU에서 오류가 나지 않습니다.
         - logits는 softmax 전 점수입니다. loss는 train.py의 calc_loss_batch에서 계산합니다.
         """
-        raise NotImplementedError("GPTModel.forward를 구현하세요.")
+        # 0. token embedding: (B, T) -> (B, T, C)
+        token_embeddings = self.tok_emb(in_idx)
+
+        # 1. position embedding: 입력과 같은 device에서 위치 0..T-1 사용
+        # 토큰 갯수만큼 위치 텐서 생성
+        positions = torch.arange(in_idx.shape[1], device=in_idx.device)
+        position_embeddings = self.pos_emb(positions)  # (T, C)
+
+        # 2. embedding 합에 dropout 적용 (eval 모드에서는 자동으로 비활성화)
+        x = self.drop_emb(token_embeddings + position_embeddings)
+
+        # 3. 토큰 ID가 아니라 두 embedding을 합친 벡터를 Transformer에 전달
+        x = self.trf_blocks(x)
+
+        # 4. 출력 투영 전 최종 정규화
+        x = self.final_norm(x)
+
+        # 5. 각 토큰의 벡터를 vocabulary 전체의 점수로 투영
+        logits = self.out_head(x)  # (B, T, vocab_size)
+
+        # 6. softmax를 적용하지 않고 logits 반환
+        return logits
+        
 
 
 def generate_text_simple(model, idx, max_new_tokens, context_size):
@@ -155,4 +177,24 @@ def generate_text_simple(model, idx, max_new_tokens, context_size):
     생성 중에는 gradient가 필요 없으므로 torch.no_grad()로 감쌉니다.
     temperature/top-k를 붙인 확장판은 train.py의 generate()로 제공됩니다.
     """
-    raise NotImplementedError("generate_text_simple을 구현하세요.")
+    
+    with torch.no_grad():
+        for _ in range(max_new_tokens):
+            # 0. idx 뒤쪽 context_size갯수만큼만 자른다? 왜?
+            # 모델의 context window를 넘지 않도록 마지막 토큰{인덱스} 기준으로 슬라이싱 
+            idx_cond = idx[:, -context_size:]
+            logits = model(idx_cond)
+
+            # 1. 마지막 위치 logits 선택
+            # [마지막 입력 토큰 다음에 올 토큰의 점수: (B, vocab_size)]
+            logits = logits[:, -1, :]
+
+            # 2. 해당 위치 기준으로 점수가 높은 token 연산 
+            # [softmax 없이도 순위는 동일]
+            idx_next = torch.argmax(logits, dim=-1, keepdim=True)  # (B, 1)
+
+            # 3. 현재 idx 뒤에 붙이기 (concat)
+            # 전체 시퀀스는 보존하고, 새 토큰을 토큰 축으로 이어 붙임
+            idx = torch.cat((idx, idx_next), dim=1)
+
+    return idx

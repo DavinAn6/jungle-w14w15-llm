@@ -40,7 +40,14 @@ def calc_loss_batch(input_batch, target_batch, model, device):
              vocab_size=200이면 ln(200) ≈ 5.3. 크게 다르면 펼치는 순서를 의심하세요.
     """
     input_batch, target_batch = input_batch.to(device), target_batch.to(device)
-    raise NotImplementedError("calc_loss_batch를 구현하세요.")
+
+    # 0. input batch(), target_batch flatten 
+    # 입력은 (B, T) 그대로 모델에 전달한 뒤 logits의 B/T 축을 펼칩니다.
+    logits = model(input_batch).flatten(0, 1)  # (Batch size x Token amount, vocab_size)
+    targets = target_batch.flatten()  # (B * T,)
+
+    # 1. calculate loss value (CEE)
+    return torch.nn.functional.cross_entropy(logits, targets)
 
 
 def calc_loss_loader(data_loader, model, device, num_batches=None):
