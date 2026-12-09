@@ -1,12 +1,12 @@
 # REPORT — mini GPT LLM 구현
 
-- NSMC 리뷰 기반 GPT 학습
-- Smoke·Light·Basic에서 text generation과 sentiment classification 실행
-- Basic pretraining 연장 후 validation loss 감소
-- Classification train data 2배 확대 후 accuracy 차이는 리뷰 2개로, 확대 효과는 확인되지 않음
-- Basic classification 원인 진단: 전체 fine-tuning과 pretraining 8 epoch 적용 후 validation accuracy 59.46% → 67.17% (seed 3개 평균)
-- Pretraining 8 epoch 이후 validation loss 정체. 현재 backbone의 한계는 pretraining data 양으로 판단
-- 실행 근거 [노트북](gpt-lab.ipynb) · 전체 출력과 구현 상세 `04 GPT — 진행 상황과 작업 기록.md`
+NSMC 영화 리뷰 기반 byte-level BPE, GPT 사전 학습, 텍스트 생성 및 감성 분류 구현·검증
+
+- 전체 테스트 **84 passed** · Tiny-batch overfit loss **5.674 → 0.0030**
+- Smoke · Light · Basic 전체 실행 완료
+- Basic 분류 개선 실험: validation accuracy **59.46% → 67.17%** (seed 3개 평균)
+
+실행 근거: [gpt-lab.ipynb](gpt-lab.ipynb) · [설정](src/configs.py)
 
 ## 0. 반·팀원
 
@@ -14,149 +14,336 @@
 |---|---|---|---|
 | 302 | 2팀 | 안다빈, 정승영, 정승수 | LMS 기준 Day별 구현, 대면 코어타임으로 리뷰 |
 
-## 1. 전체 흐름
+---
 
-```text
-Pretraining
-  NSMC 리뷰 → Byte-level BPE → Next-token Dataset (input, target)
-  input → Token + position embedding → Causal Transformer blocks → LM head → logits
-  logits + target → Next-token loss → Parameter update → Checkpoint
+## 1. 전체 흐름 ⭐
 
-Pretrained checkpoint
-  ├─ Text generation → Prompt → GPT + LM head → 마지막 위치의 token 선택·추가
-  └─ Sentiment classification → 리뷰 → GPT + classification head → 마지막 non-pad 위치에서 분류
-```
+### [mini GPT 모델 구성 (HTML)](images/mini%20GPT%20%EB%AA%A8%EB%8D%B8%20%EA%B5%AC%EC%84%B1.html)
 
-- Smoke tensor trace의 입력 조건은 batch size 2, sequence length 8.
+Basic: Vocabulary 3,000 · Context 128 · Embedding 192 · 6 Heads · 4 Blocks
 
-| 지점 | Tensor shape | 관찰 |
+<details>
+<summary>Smoke tensor trace 및 학습 경로</summary>
+
+| 지점 | Tensor shape | 역할 |
 |---|---|---|
-| input token ID | `(2, 8)` | 리뷰 조각 2개, 각각 8 tokens |
-| token embedding | `(2, 8, 64)` | token별 벡터 |
-| position embedding | `(8, 64)` | batch 전체에 같은 위치 벡터를 더함 |
-| 합산 → block 0 → block 1 → `final_norm` | 각 `(2, 8, 64)` | token별 표현 크기 유지 |
-| `out_head` | `(2, 8, 300)` | 각 위치의 token 300개에 대한 logits |
+| Input / Target | `(2, 8)` / `(2, 8)` | 다음 token을 정답으로 구성 |
+| Token / Position Embedding | `(2, 8, 64)` / `(8, 64)` | token 및 위치를 벡터로 표현 |
+| Embedding 합산<br>→ Block 0 → Block 1<br>→ Final LayerNorm | 각 `(2, 8, 64)` | 문맥 정보 반영 및 token별 변환 |
+| LM Head | `(2, 8, 300)` | 각 위치의 vocabulary logits |
+| Cross Entropy | scalar | target과 비교하여 parameter 업데이트 |
+| Classification Head | `(2, 8, 2)` → `(2, 2)` | 마지막 non-pad 위치에서 분류 logits 선택 |
+
+Pretraining checkpoint를 text generation에 활용하거나 classification head 교체 후 fine-tuning. Trace: `python tools/selfcheck.py --day 7 --trace`.
+
+</details>
+
+---
 
 ## 2. 핵심 구현
 
-- Byte-level BPE에서 가장 자주 나오는 token pair를 merge하고, `encode`에서 같은 merge 순서 적용
-- `GPTDatasetV1`에서 input보다 한 token 뒤로 target을 설정해 각 위치의 next-token prediction에 사용
-- Token embedding과 position embedding을 더해 model input 구성
-- Causal mask로 현재·이전 token만 참조하도록 제한
-- Multi-head attention에서 `view → transpose` 순서로 head 분리
-- Transformer block의 attention과 FeedForward에 pre-LayerNorm과 residual connection 적용
-- Attention은 token 사이의 정보를 결합하고, FeedForward는 각 token을 독립적으로 변환
-- `calc_loss_batch`에서 batch와 sequence axis를 펼친 뒤 logits와 target을 `F.cross_entropy`에 전달
-- Classification fine-tuning에서 새 head, 마지막 Transformer block, `final_norm`을 제외한 parameter freeze
-- Classification 예측에 마지막 non-pad 위치의 logits 사용
+### 2.1 BPE (`get_pair_counts`, `merge_pair`, `train`)
 
-## 3. 검증 결과
+- 인접한 token pair의 빈도 계산 후 최빈 pair를 새 token으로 병합. 매 병합 이후 갱신된 token sequence를 기준으로 빈도 재계산
+- 왼쪽부터 순차적으로 병합하며 동일 token의 중복 병합 방지 (예: `[5, 5, 5]`에서 `(5, 5)`를 `99`로 병합 → `[99, 5]`)
+- 학습한 병합 순서를 저장하고 encoding 시 동일한 순서 적용. Decoding 시 token을 bytes로 복원한 후 UTF-8 문자열로 변환
+- 주의: 병합 후 index를 한 칸만 이동하면 이미 병합한 token이 다음 pair에 다시 쓰임. Encoding의 병합 순서가 학습 순서와 다르면 같은 문장도 다른 token ID로 변환
 
-| 검증 | 결과 | 확인한 점 |
-|---|---|---|
-| 전체 test | **84 passed** | [`python tools/selfcheck.py --all`](tools/selfcheck.py) |
-| Initial loss | 6.012 · 기준 `ln(300) ≈ 5.704` | 균등 예측 기준에 가까운 initial loss 확인 |
-| Causal mask | 미래 위치 weights = 0 | 미래 token 변경 후 이전 위치의 출력 일치 확인 |
-| Tiny-batch overfit | 5.674 → 0.0030 · 200 steps | 한 batch로 forward부터 optimizer까지 동작 확인 |
-| Greedy generation | Prompt 4 tokens → 전체 44 tokens | 매 step에서 최근 최대 32 tokens만 model에 입력 |
+### 2.2 Dataset (`GPTDatasetV1`) · Embedding
 
-### Day별 test
+- 동일한 길이의 input·target을 한 token씩 어긋나도록 sliding window 구성. 마지막 target을 확보할 수 있는 범위까지만 window 생성
+- `max_length`: sequence 길이, `stride`: window 이동 간격. Stride 감소 시 sample 간 중복 증가
+- Token embedding `(B, T, C)`과 position embedding `(T, C)`을 합산하여 동일 token의 위치별 표현 구분. Position index는 input과 동일한 device에서 생성
+- 주의: Window 시작 위치의 범위를 잘못 잡으면 마지막 sample의 target이 `max_length`보다 짧아짐
 
-| 범위 | 통과 수 |
+### 2.3 Attention (single-head, causal multi-head)
+
+- Single-head와 multi-head에서 `scaled_dot_product_attention` 공통 사용. 마지막 두 축을 대상으로 연산하여 별도의 head 반복문 없이 처리
+- Attention score를 `sqrt(head_dim)`으로 scaling한 후 key 방향(마지막 축)에 softmax 적용
+- Softmax 전 대각선 위의 attention score를 `-inf`로 masking하여 미래 token 참조 차단. 현재 및 이전 위치는 참조 허용
+- Head 분리: `(B, T, H, D)`로 `view` 후 `transpose`하여 `(B, H, T, D)`로 변환. Head 결합 시 역순 변환 후 `contiguous()`를 거쳐 `view`
+- 주의: `(B, T, C)`를 곧바로 `(B, H, T, D)`로 `view`하면 shape는 맞지만 token과 head가 섞임. `transpose` 직후 `view`는 memory layout 문제로 RuntimeError. Mask는 실제 입력 길이에 맞게 `[:T, :T]`로 잘라 사용
+
+### 2.4 Block · GPT (LayerNorm, FeedForward, TransformerBlock, GPTModel, `calc_loss_batch`, generation)
+
+- 각 token의 마지막 feature 축을 기준으로 LayerNorm 적용. `keepdim=True`로 연산 축 유지, `unbiased=False`로 `nn.LayerNorm`과 동일한 분산 계산
+- FeedForward는 `Linear(C → 4C) → GELU → Linear(4C → C)` 순서로 token별 독립 변환. Residual connection을 위해 최종 feature 크기를 C로 복원
+- Attention과 FeedForward 각각에 pre-LayerNorm 및 residual connection 적용. 두 번째 residual connection의 입력은 attention sublayer를 통과한 결과
+- `GPTModel.forward`에서 embedding → TransformerBlock → `final_norm` → LM head 순서로 연결. LM head에서 각 위치의 feature를 vocabulary logits로 변환
+- `calc_loss_batch`에서 logits `(B, T, V)`와 target `(B, T)`을 각각 `(B×T, V)`, `(B×T,)`로 변환. `cross_entropy`에는 softmax 이전 logits 전달
+- Greedy generation: 매 step 최근 context window만 모델에 입력하고 마지막 위치에서 선택한 token을 전체 sequence에 추가
+- 주의: `cross_entropy`에 softmax 결과를 넣으면 softmax가 두 번 적용됨. Generation 전 `model.eval()`을 호출하지 않으면 dropout 때문에 같은 prompt의 greedy 출력이 매번 달라짐 (5절)
+
+### 2.5 분류 (`prepare_for_classification`, `last_token_logits`)
+
+- LM head를 2-class classification head로 교체. 기존 parameter를 freeze한 후 마지막 TransformerBlock, `final_norm`, 새 head만 학습
+- 리뷰별 실제 token 길이가 다르므로 `[:, -1, :]` 대신 마지막 non-pad 위치의 logits 선택. Padding 길이와 무관하게 동일 문장의 동일 token 위치에서 분류
+- 주의: `[:, -1, :]`를 쓰면 padding token 위치의 logits를 읽어, 같은 문장도 padding 길이에 따라 분류 결과가 달라짐 (3.1절 Day 8 검증)
+
+---
+
+## 3. 검증 결과 ⭐
+
+
+### 3.1 Unit Test 및 구조적 검증
+
+Day별 구현 직후 Unit Test 및 [노트북](gpt-lab.ipynb) 기반 구조적 검증 진행
+
+전체 테스트 결과: **84 passed (4.03초)**
+
+| 구현 단계 | Unit Test | 핵심 검증 |
+|---|---:|---|
+| Day 2 · BPE | 17 passed | Pair merge, 원문 복원 |
+| Day 3 · Dataset / Embedding | 6 passed | Next-token shift, 위치 구분 |
+| Day 4 · Single-head Attention | 10 passed | Scaling, softmax 행 합 |
+| Day 5 · Multi-head Attention | 12 passed | **Causal Mask — 미래 정보 차단** |
+| Day 6 · TransformerBlock | 13 passed | LayerNorm, gradient flow |
+| Day 7 · GPT / Loss / Generation | 28 passed | **Initial Loss — 6.012 ≈ ln(300)** |
+| Day 8 · Classification | 11 passed | Padding 길이에 따른 출력 불변성 |
+
+※ Day 7 테스트에 Day 6의 13개 테스트 포함. 전체 84개는 중복 제외 기준.
+
+#### 상세 검증 근거
+
+<details>
+<summary>Day 2 · BPE</summary>
+
+- 중복 없는 pair merge 확인: `[5, 5, 5] → [99, 5]`
+- Smoke vocabulary 300개, merge 40개 학습
+- Encode → Decode round-trip을 통한 원문 복원 확인
+- 문자열 `한글`의 UTF-8 6 bytes → BPE 4 tokens 변환 확인
+
+</details>
+
+<details>
+<summary>Day 3 · Dataset / Embedding</summary>
+
+- Input과 target의 한 token 차이 확인
+  - `input[1:] == target[:-1]` → True
+- Token embedding과 position embedding 합산
+  - `(2, 4, 8) + (4, 8) → (2, 4, 8)`
+- 동일 token이라도 위치가 다르면 서로 다른 벡터로 표현됨을 확인
+
+</details>
+
+<details>
+<summary>Day 4 · Single-head Attention</summary>
+
+- Softmax 이후 attention weights의 각 행 합이 1임을 확인
+- Scaling 적용 전·후 attention 분포 비교 (`D=64`)
+
+| 구분 | 최대 Attention Weight |
 |---|---:|
-| Day 2 · BPE | 17 |
-| Day 3 · Dataset | 6 |
-| Day 4 · Single-head attention | 10 |
-| Day 5 · Multi-head attention | 12 |
-| Day 6 · LayerNorm, FeedForward, TransformerBlock | 13 |
-| Day 7 · GPT model, loss, generation (Day 6 포함) | 28 |
-| Day 8 · sentiment classification | 11 |
-| 전체 (중복 제외) | 84 |
+| Scaling 미적용 | 0.873 |
+| Scaling 적용 | 0.365 |
 
-## 4. 규모별 실행
+- 미래 token(위치 3~4) 변경 후 과거 위치(0~2)의 출력 불변 확인
 
-### 4.1 Pretraining
+</details>
 
-- Smoke·Light·Basic 모두 CUDA에서 설정한 epoch 완료. [설정](src/configs.py) · [실행 로그](gpt-lab.ipynb)
+<details>
+<summary><b>Day 5 · Multi-head Attention — Causal Mask</b></summary>
 
-#### Model과 data 설정
+동일 입력에 대한 causal mask 적용 전·후 attention matrix 비교
 
-| Run | Vocab / context length | Embedding / heads / blocks | Parameters | Batch size | Epoch / optimizer steps |
-|---|---:|---:|---:|---:|---:|
-| Smoke | 300 / 32 | 64 / 4 / 2 | 140,160 | 4 | 1 / 67 |
-| Light | 1,000 / 64 | 128 / 4 / 2 | 660,224 | 8 | 5 / 800 |
-| Basic | 3,000 / 128 | 192 / 6 / 4 | 2,954,112 | 16 | 2 / 784 |
+Attention weight shape: `(1, 2, 5, 5)` (head 0 출력)
 
-| Run | Train / validation text(자) | Train / validation samples | 전체 training input tokens | 기록된 소요 시간 |
-|---|---:|---:|---:|---|
-| Smoke | 5,000 / 1,000 | 270 / 55 | 8,576 | — |
-| Light | 100,000 / 10,000 | 1,282 / 128 | 409,600 | Encoding 10.8초 · 학습 5초 |
-| Basic | 1,378,687 / 121,314 | 6,281 / 557 | 1,605,632 | BPE training 847초 · encoding 432초 |
+**Mask OFF**
 
-#### Loss 결과
+```text
+0.195  0.249  0.189  0.214  0.155
+0.174  0.228  0.224  0.211  0.164
+0.218  0.138  0.131  0.161  0.352
+0.181  0.184  0.220  0.208  0.206
+0.151  0.234  0.270  0.231  0.114
+```
 
-| Run | Evaluation steps | 마지막 평가까지 input tokens | Train loss 처음 → 마지막 | Validation loss 처음 → 마지막 |
-|---|---|---:|---:|---:|
-| Smoke | 0, 20, 40, 60 | 7,808 | 5.750 → 4.556 | 5.802 → 4.434 |
-| Light | 0~700 (100 간격) | 358,912 | 7.094 → 5.459 | 7.063 → 5.632 |
-| Basic | 0, 200, 400, 600 | 1,230,848 | 8.161 → 6.740 | 8.162 → 6.805 |
+**Mask ON**
 
-- Loss 기록 범위는 첫 update 직후부터 마지막 정기 evaluation까지.
-- Vocabulary size 차이를 고려해 각 run 내 loss 추세 비교.
-- Basic loss가 Light보다 큰 원인은 높은 균등 예측 기준선(`ln(3000) ≈ 8.0` vs `ln(1000) ≈ 6.9`)과 token당 더 많은 글자 수. 기준선 대비 감소폭은 2 epoch에서 비슷(약 1.2 vs 1.3)하고 4 epoch에서 약 2.3.
+```text
+1.000  0.000  0.000  0.000  0.000
+0.432  0.568  0.000  0.000  0.000
+0.448  0.283  0.269  0.000  0.000
+0.228  0.232  0.277  0.263  0.000
+0.151  0.234  0.270  0.231  0.114
+```
 
-![Smoke pretraining loss. Step 0~60의 train·validation loss](images/loss_smoke.png)
+- Mask 적용 후 대각선 위쪽의 attention weight가 모두 0으로 변경
+- 미래 token(위치 5~7) 변경 후 과거 위치(0~4)의 출력 일치 확인
+- `torch.allclose(..., atol=1e-5)` → True
+- `transpose` 이후 `view` 오류 재현 및 `contiguous()` 처리 후 정상 변환 확인
 
-![Light pretraining loss. Step 0~700의 train·validation loss](images/loss_light.png)
+</details>
 
-![Basic pretraining loss. Step 0~600의 train·validation loss](images/loss_basic.png)
+<details>
+<summary>Day 6 · TransformerBlock</summary>
 
-### 4.2 Text generation
+- LayerNorm 적용 후 각 token의 feature 평균 ≈ 0, 표준편차 ≈ 1
+- PyTorch `nn.LayerNorm`과 출력 일치 확인
+- 한 token 변경 시 다른 위치에 미치는 영향 비교
 
-- 동일 prompt `이 영화는`에 대한 greedy generation 비교.
-
-| Run | Greedy 출력 일부 | 관찰 |
-|---|---|---|
-| Smoke | `이 영화는� �������� ��� ������ …` | Prompt 복원, 생성 구간에 `�` 다수 출현 |
-| Light | `이 영화는건가 있는건다... 이 있는건지이 있는 99. 90년 정말 정말 정말 …` | 리뷰 표현 등장과 단어 반복 |
-| Basic | `이 영화는 나서 이러운영화.. 이러운건이 가는 드라마 …` | 리뷰 표현 등장, 문장 연결은 어색함 |
-
-- `�`는 한국어 한 글자(UTF-8 3 bytes)의 일부 byte만 담은 token이 이어지지 못해 decode에 실패한 자리. Vocab 300인 Smoke는 token 대부분이 단일 byte라 빈번하고, Basic greedy 출력에서는 0개.
-
-#### Basic의 generation 방식 비교
-
-- 동일 prompt와 checkpoint에 `model.eval()` 적용. 방식마다 새 token 40개 생성.
-
-| 방식 | 저장된 Basic 출력 |
+| 구성 요소 | 다른 위치의 출력 |
 |---|---|
-| Greedy | `이 영화는 나서 이러운영화.. 이러운건이 가는 드라마이 가는 드라마 내가 본거라. 이러운영화..정말 이러가는 드라마.. 이러운` |
-| `T=0.8` | `이 영화는 다르�기에 마지막 살필요없다. 모두해라.형영화있다.는 좋고요. 느껴켜도 최고^^ 없다이게 자기 생당은 어울는 모든 백감` |
-| `T=0.8, top-k=20` | `이 영화는... 그영화라고, 한다 너무 좋네요.. 개기서 나고 그때도 한 사람인도.. 그냥 봤지만.. 어른다 그냥 한마디로도 자꾸 한나의` |
+| FeedForward | 유지 |
+| Multi-head Attention | 변화 |
 
-### 4.3 Sentiment classification
+- TransformerBlock 통과 전·후 tensor shape 유지 및 값 변화 확인
+- Backpropagation 이후 gradient 전달 확인
 
-- 공통 설정은 AdamW learning rate `5e-4`, weight decay `0.1`, train batch size 16, validation batch size 64.
+| Parameter | Gradient Norm |
+|---|---:|
+| Attention `W_query` | 1.3542 |
+| FeedForward 첫 Linear | 5.7125 |
 
-#### Fine-tuning 설정
+</details>
 
-| Backbone | Train / validation 리뷰 | Max tokens | Epoch | Trainable / total parameters |
+<details>
+<summary><b>Day 7 · GPT / Loss / Generation — Initial Loss</b></summary>
+
+학습 전 vocabulary의 모든 token을 균등한 확률로 예측한다고 가정한 Cross Entropy Loss와 실제 초기 Loss 비교
+
+| 구분 | Loss |
+|---|---:|
+| 이론적 기준값 `ln(300)` | 5.704 |
+| 실제 초기 Loss | 6.012 |
+
+- 실제 초기 Loss가 이론적 기준값과 유사한 범위에 있음을 확인
+- 초기 가중치에 따라 균등분포와 차이 발생 가능
+- 초기 Loss 비교는 기본적인 sanity check로, 전체 계산의 정확성을 보장하지는 않음
+- Logits shape: `(4, 16, 300)`
+- Greedy generation: prompt 4 tokens → 전체 44 tokens
+- 매 생성 step에서 최근 최대 32 tokens만 모델에 입력
+
+</details>
+
+<details>
+<summary>Day 8 · Classification</summary>
+
+동일 문장에 padding을 각각 2개, 8개 추가한 후 분류 logits 비교
+
+| Logits 선택 방식 | 출력 일치 여부 |
+|---|---|
+| 마지막 non-pad 위치 | True |
+| 마지막 위치 `[:, -1, :]` | False |
+
+- Padding 길이와 무관하게 동일한 문장의 분류 결과 유지 확인
+
+</details>
+
+
+
+
+### 3.2 Tiny-batch Overfit
+
+개별 구현 검증 이후 전체 모델의 학습 경로(forward → loss → backward → optimizer update) 확인
+
+| 설정 | 결과 |
+|---|---|
+| Smoke 모델 · 고정된 무작위 input/target 1 batch (`B=2, T=8`) | 200회 반복 학습 |
+| AdamW · learning rate `3e-3` · seed 0 | Loss **5.6743 → 0.0030** (약 99.95% 감소) |
+
+<img src="images/loss_tiny_batch.png" alt="Tiny-batch overfit의 저장된 5개 loss 측정점" width="650">
+
+고정된 작은 batch에 대한 암기를 통해 전체 모델의 학습 가능 여부 확인. 실제 데이터에서의 일반화 성능은 별도 실험 필요
+
+---
+
+## 4. 규모별 실행 및 결과 분석 ⭐
+
+### 4.1 Smoke · Light · Basic 실행 조건 및 결과
+
+- 실행 환경: CUDA · NVIDIA GeForce RTX 5070 Ti Laptop GPU · Python 3.12.16 · PyTorch 2.14.1+cu130
+- NSMC 리뷰 기반 세 규모 모두 설정한 pretraining epoch 및 텍스트 생성·감성 분류 실행 완료
+
+| Pretraining 설정 | Smoke | Light | Basic |
+|---|---:|---:|---:|
+| Train text (자) | 5,000 | 100,000 | 1,378,687 |
+| Validation text (자) | 1,000 | 10,000 | 121,314 |
+| Vocabulary / Context | 300 / 32 | 1,000 / 64 | 3,000 / 128 |
+| Embedding / Heads / Blocks | 64 / 4 / 2 | 128 / 4 / 2 | 192 / 6 / 4 |
+| Parameters | 140,160 | 660,224 | 2,954,112 |
+| Batch size | 4 | 8 | 16 |
+| Epoch / Steps | 1 / 67 | 5 / 800 | 2 / 784 |
+| Train / validation samples | 270 / 55 | 1,282 / 128 | 6,281 / 557 |
+| 전체 학습 input tokens | 8,576 | 409,600 | 1,605,632 |
+
+<details>
+<summary>실행 시간 및 평가 조건</summary>
+
+| Run | 정기 evaluation<br>step | 마지막 평가까지<br>input tokens | 기록된 소요 시간 |
+|---|---|---:|---|
+| Smoke | 0, 20, 40, 60 | 7,808 | BPE 학습 0.08초 |
+| Light | 0~700 (100 간격) | 358,912 | Encoding 10.8초 · 학습 5초 |
+| Basic | 0, 200, 400, 600 | 1,230,848 | BPE training 847초<br>Encoding 432초 |
+
+Loss 기록 범위: 첫 update 직후부터 마지막 정기 evaluation까지 (최종 checkpoint 전체 평가와 구분)
+
+</details>
+
+### 4.2 Loss Curve 및 학습 결과 분석
+
+| Loss 변화 | Smoke | Light | Basic |
+|---|---:|---:|---:|
+| Train | 5.750 → 4.556 | 7.094 → 5.459 | 8.161 → 6.740 |
+| Validation | 5.802 → 4.434 | 7.063 → 5.632 | 8.162 → 6.805 |
+
+<p><img src="images/loss_smoke.png" alt="Smoke loss curve" width="32%"> <img src="images/loss_light.png" alt="Light loss curve" width="32%"> <img src="images/loss_basic.png" alt="Basic loss curve" width="32%"></p>
+
+- 세 규모 모두 Train·Validation Loss 감소. 실제 리뷰 데이터에 대한 next-token 학습 진행 확인
+- Vocabulary 크기와 token 단위가 달라 절대 loss의 직접 비교는 어려움. 균등 예측 기준 `ln(V)`: Smoke 5.70 / Light 6.91 / Basic 8.01
+- 모델 크기, 데이터, vocabulary, 학습량이 동시에 변경되어 개별 요소의 효과는 분리하지 못함
+
+### 4.3 Text Generation 및 Sentiment Classification
+
+#### Text Generation
+
+동일 prompt `이 영화는`에 대한 각 규모의 마지막 pretraining greedy generation 출력 (노트북 저장 결과).
+
+| Run | 생성 결과 | 관찰 |
+|---|---|---|
+| Smoke | 이 영화는� �������� ��� ������ ������������������������������� | Prompt 복원은 가능하나 생성 구간의 대부분이 UTF-8 대체 문자. 유효한 한글 단어 생성에 어려움 |
+| Light | 이 영화는건가 있는건다...<br>이 있는건지이 있는 99. 90년<br>정말 정말 정말 정말 정말 정말 정말� 정말 ㅋㅋ 정말 업이 없는 | `있는`, `정말`, `ㅋㅋ` 등 리뷰에서 자주 쓰이는 표현 등장. 동일 단어 반복 및 문맥 연결 부족 |
+| Basic | 이 영화는 나서 이러운영화.. 이러운건이 가는 드라마이 가는 드라마<br>내가 본거라. 이러운영화..정말 이러가는 드라마.. 이러운가... 이러운건이 가는 드라마 | `영화`, `드라마`, `내가 본` 등 리뷰와 관련된 단어 및 구절 생성. UTF-8 대체 문자 미출현. 다만 비문과 유사 구절 반복으로 완결된 문장 생성에는 한계 |
+
+- `�`: 생성된 byte sequence의 UTF-8 decoding 실패를 나타내는 대체 문자
+- Smoke는 vocabulary 대부분이 단일 byte token으로, 올바른 한글 byte sequence 생성에 어려움. Light·Basic에서는 더 긴 merge token을 사용할 수 있어 단어와 구절 형태가 나타남
+- 세 규모의 모델 크기, 학습 데이터 및 vocabulary가 함께 달라지므로 생성 결과 차이를 특정 요인 하나의 효과로 해석하기는 어려움
+
+<details>
+<summary>Basic: Generation 방식별 출력 (동일 prompt·checkpoint, 새 token 40개)</summary>
+
+| 방식 | 저장된 출력 |
+|---|---|
+| Greedy | 이 영화는 나서 이러운영화.. 이러운건이 가는 드라마이 가는 드라마 내가 본거라. 이러운영화..정말 이러가는 드라마.. 이러운 |
+| `T=0.8` | 이 영화는 다르�기에 마지막 살필요없다. 모두해라.형영화있다.는 좋고요. 느껴켜도 최고^^ 없다이게 자기 생당은 어울는 모든 백감 |
+| `T=0.8, top-k=20` | 이 영화는... 그영화라고, 한다 너무 좋네요.. 개기서 나고 그때도 한 사람인도.. 그냥 봤지만.. 어른다 그냥 한마디로도 자꾸 한나의 |
+
+`model.eval()` 상태에서 생성 방식만 변경
+
+</details>
+
+#### Sentiment Classification
+
+| 결과 | Smoke | Light | Basic |
+|---|---:|---:|---:|
+| Train accuracy (80개) | 45.00% | 68.75% | 71.25% |
+| Validation accuracy (320개) | **49.06%** (157/320) | **56.56%** (181/320) | **59.69%** (191/320) |
+| Train loss | 0.710 → 0.693 | 0.797 → 0.534 | 0.730 → 0.570 |
+| Validation loss | 0.698 → 0.695 | 0.782 → 0.703 | 0.735 → 0.674 |
+
+- Smoke는 이진 분류의 무작위 예측 수준에 근접. Light·Basic에서 정확도 개선 관찰
+- Basic 역시 validation accuracy 약 60% 수준으로, 추가 개선 실험 진행
+
+<details>
+<summary>Fine-tuning 설정 및 예측 예시</summary>
+
+| Backbone | Train / validation<br>리뷰 수 | Max<br>tokens | Epoch | Trainable / total<br>parameters |
 |---|---:|---:|---:|---:|
 | Smoke | 2,000 / 500 | 32 | 2 | 50,050 / 121,090 |
 | Light | 4,000 / 800 | 64 | 3 | 198,402 / 532,482 |
 | Basic | 4,000 / 800 | 128 | 3 | 445,058 / 2,378,498 |
 
-#### Loss와 accuracy
-
-- Loss는 50 steps 간격으로 train·validation 각각 5 batches 평가.
-- Accuracy는 마지막 epoch의 train 리뷰 80개와 validation 리뷰 앞 320개에서 계산.
-
-| Backbone | Train loss 처음 → 마지막 | Validation loss 처음 → 마지막 | Train accuracy | Validation accuracy |
-|---|---:|---:|---:|---:|
-| Smoke | 0.710 → 0.693 | 0.698 → 0.695 | 45.00% | 49.06% (157/320) |
-| Light | 0.797 → 0.534 | 0.782 → 0.703 | 68.75% | 56.56% (181/320) |
-| Basic | 0.730 → 0.570 | 0.735 → 0.674 | 71.25% | 59.69% (191/320) |
-
-#### Validation 리뷰 앞 5개의 예측 예시
+공통 설정: AdamW, lr `5e-4`, weight decay `0.1`, train batch 16, validation batch 64. Loss는 50 steps 간격으로 각각 5 batches 평가. Accuracy는 마지막 epoch의 train 80개와 validation 앞 320개 기준.
 
 | 리뷰 | 정답 | Light | Basic |
 |---|---|---|---|
@@ -166,119 +353,152 @@ Pretrained checkpoint
 | 귀여운 캐릭터들도 많이 나와서 보러 가야 겠어요.. | 긍정 | 긍정 | 부정 |
 | 블랙 코미디가 싫어요. | 부정 | 긍정 | 긍정 |
 
-### 4.4 Basic 후속 실험
+</details>
 
-| 실험 | 확인할 질문 | 바꾼 것 | 고정한 것 |
-|---|---|---|---|
-| Pretraining 2 → 4 epoch | Pretraining을 더 하면 validation loss와 generation 반복이 줄어드는지 | Epoch 2 → 4 (optimizer steps 784 → 1,568) | Train data, vocabulary, batch size, learning rate, seed 42 |
-| Classification train 리뷰 4,000 → 8,000개 | Fine-tuning data를 늘리면 validation accuracy가 오르는지 | Train 리뷰 수 (optimizer steps 750 → 1,500) | 시작 checkpoint(Basic 2 epoch), epoch 3, seed, learning rate, batch size, validation 리뷰 800개 |
-| Classification 원인 진단 | Accuracy가 낮은 원인이 backbone 품질인지, 학습 가능한 범위인지 | Backbone checkpoint(2·4·8·12·16 epoch), freeze 범위, learning rate, seed | Train 리뷰 앞 4,000개, epoch 3, batch size, validation 리뷰 800개 |
+### 4.4 추가 개선 실험 및 한계 ⭐
 
-#### Pretraining 2 → 4 epoch
+#### 문제: Basic 감성 분류 정확도가 낮은 이유는 무엇인가?
 
-- 기존 checkpoint의 model weights와 AdamW 상태를 복원해 추가 학습.
-- 4.1절의 Basic 마지막 loss는 step 600에서 평가한 validation 10 batches 기준. 이 표는 각 epoch의 최종 checkpoint를 동일 LM validation data 전체에서 평가한 결과.
-- 결과: Validation loss 0.64 감소, prompt 3개 중 2개에서 반복 감소.
+기존 Basic 모델(사전 학습 2 epoch, 일부 층만 fine-tuning)의 감성 분류 정확도는 약 60%. 개선 실험에 앞서 동일한 validation 리뷰 800개 전체에서 Baseline 재평가 (4.3절의 320개 평가와 구분).
 
-![Basic pretraining 2 → 4 epoch loss. 누적 step 0~1,568의 train·validation loss와 checkpoint별 전체 validation loss](images/loss_basic_4epochs.png)
-
-- 선은 10 batches 기준 정기 평가, 검은 점은 checkpoint의 전체 validation 평가. 점선은 2 epoch checkpoint에서 재개한 지점.
-- 4 epoch 끝까지 loss 감소가 이어져 2 epoch 시점의 Basic은 학습 부족 상태로 판단.
-
-| Pretraining | 누적 optimizer steps | Validation samples / target tokens | Validation loss |
-|---|---:|---:|---:|
-| 2 epoch | 784 | 557 / 71,296 | 6.3793 |
-| 4 epoch | 1,568 | 557 / 71,296 | **5.7354** |
-| 차이 | +784 | 동일 | −0.6439 |
-
-| Prompt | `�` 개수 (2 → 4 epoch) | 3-gram 반복 횟수 (2 → 4 epoch) |
+| 비교 기준 | Accuracy | Validation loss |
 |---|---:|---:|
-| `이 영화는` | 0 → 0 | 8 → 13 |
-| `배우들의 연기가` | 0 → 0 | 10 → 3 |
-| `다시 보고 싶은` | 0 → 0 | 8 → 1 |
+| 모든 리뷰를 부정으로 예측 (다수 클래스 기준) | 51.75% (414/800) | — |
+| 기존 Basic 모델 | 59.50% (476/800) | 0.6905 |
 
-- 같은 prompt별로 greedy 40 tokens 생성. 연속 3 tokens 조합의 재등장 횟수로 반복 비교.
+낮은 분류 정확도의 원인을 확인하기 위해 분류 학습 데이터, Backbone의 사전 학습량, fine-tuning 범위를 각각 변경. 동일한 validation 리뷰 800개 및 seed 42 기준 비교.
 
-#### Classification train 리뷰 4,000 → 8,000개
+| 변경한 조건 | Validation accuracy | 관찰 |
+|---|---:|---|
+| 기존 Basic (Baseline)<br>사전 학습 2 epoch · 일부 층만 학습 | 59.50% | 비교 기준 |
+| 분류 학습 데이터 확대<br>리뷰 4,000 → 8,000개 | 59.75% (+0.25%p) | 정답 2개 증가에 그쳐 확대 효과 확인 어려움 |
+| Backbone 사전 학습 연장<br>2 → 4 epoch | 63.00% (+3.50%p) | 사전 학습량 증가에 따른 정확도 개선 |
+| Fine-tuning 범위 확대<br>일부 층 → 전체 층 (lr `5e-4`) | 65.25% (+5.75%p) | 동결된 parameter까지 학습했을 때 정확도 개선 |
 
-- 동일 Basic 2 epoch checkpoint에서 각각 시작해 같은 validation 리뷰 800개에서 평가.
-- 8,000개는 baseline의 앞 4,000개를 포함. Validation 800개는 부정 414 · 긍정 386으로, 한 class만 예측하는 기준 accuracy는 51.75%.
-- 결과: 두 classifier 모두 기준 accuracy보다 약 8%p 높고, 서로의 차이는 리뷰 2개.
+Pretraining 연장 및 전체 fine-tuning에서 각각 개선 확인. 두 변경을 함께 적용하여 seed 3개(42, 0, 1)로 재검증
 
-| Train 리뷰 | Optimizer steps | Validation 정답 | Validation accuracy | Validation loss |
+<img src="images/basic_improvement.png" alt="Basic 후속 실험: Pretraining epoch별 LM validation loss와 3개 seed 분류 accuracy" width="900">
+
+| 설정 | Validation accuracy (평균) | Classification validation loss (평균) |
+|---|---:|---:|
+| Baseline (2 epoch, 부분 FT) | 59.46% | 0.6898 |
+| 4 epoch + 전체 FT | 65.04% | 0.6544 |
+| 8 epoch + 전체 FT | **67.17%** | 0.6621 |
+| 12 epoch + 전체 FT | 64.92% | 0.6852 |
+| 16 epoch + 전체 FT | 66.42% | 0.7154 |
+
+최고 validation accuracy는 **59.46% → 67.17% (+7.71%p)**. 
+- 8 epoch 이후에도 train loss는 감소했으나 LM validation loss는 거의 정체, 분류 정확도도 64.92~67.17% 범위에서 추가 개선 없음
+- 8·12·16 epoch 간 차이는 seed별 편차와 비슷한 수준으로, 특정 epoch의 우위로 해석하지 않음
+- 동일 데이터의 반복 학습만으로는 일반화 성능 개선에 한계가 있는 것으로 관찰
+- 더 다양한 pretraining 데이터 확보를 개선 후보로 판단 (데이터 양과 모델 크기의 개별 효과는 미검증)
+
+<details>
+<summary>상세 ① Pretraining 2 → 4 epoch</summary>
+
+기존 checkpoint의 model 및 AdamW 상태 복원 후 784 steps 추가 학습. Train data, vocabulary, batch size, lr 동일, seed 42로 재설정.
+
+<img src="images/loss_basic_4epochs.png" alt="Basic pretraining 2에서 4 epoch까지의 loss" width="700">
+
+| Pretraining | 누적 optimizer<br>steps | 전체 LM<br>validation loss |
+|---|---:|---:|
+| 2 epoch | 784 | 6.3793 |
+| 4 epoch | 1,568 | 5.7354 |
+
+동일 validation 557 samples / 71,296 target tokens 기준으로 0.6439 감소. 정기 evaluation(10 batches)과 최종 checkpoint 전체 평가 구분.
+
+| Prompt | `�` 개수<br>(2 → 4 epoch) | 3-gram 반복<br>(2 → 4 epoch) |
+|---|---:|---:|
+| 이 영화는 | 0 → 0 | 8 → 13 |
+| 배우들의 연기가 | 0 → 0 | 10 → 3 |
+| 다시 보고 싶은 | 0 → 0 | 8 → 1 |
+
+Greedy 40 tokens 기준 prompt 3개 중 2개에서 반복 감소.
+
+</details>
+
+<details>
+<summary>상세 ② Classification train 리뷰 확대</summary>
+
+동일 Basic 2 epoch checkpoint, seed, lr, batch size, 3 epoch, validation 800개로 비교. Train 리뷰 8,000개는 기존 4,000개 포함. 데이터 증가에 따라 optimizer steps도 증가.
+
+| Train 리뷰 | Steps | 정답 수 | Accuracy | Validation loss |
 |---|---:|---:|---:|---:|
-| 4,000 (baseline) | 750 | 476/800 | 59.50% | 0.6905 |
+| 4,000 | 750 | 476/800 | 59.50% | 0.6905 |
 | 8,000 | 1,500 | 478/800 | 59.75% | 0.6938 |
-| 차이 | +750 | +2 | +0.25%p | +0.0033 |
 
-- 리뷰 확대와 함께 optimizer steps도 증가. Accuracy 소폭 상승 및 loss 소폭 증가. [후속 실험 로그](gpt-lab.ipynb)
-- 예측 변화는 오답 → 정답 102개, 정답 → 오답 100개. 순증 2개로, 이번 설정에서 data 확대 효과는 확인되지 않음.
+오답 → 정답 102개, 정답 → 오답 100개. 이번 조건에서는 데이터 확대 효과 확인 어려움. Validation 800개는 부정 414개·긍정 386개.
 
-#### Classification 원인 진단
+</details>
 
-**배경.** 같은 train 리뷰 4,000개로 TF-IDF(글자 n-gram) + logistic regression을 학습하면 validation accuracy 78.2%, train accuracy 약 93%. 이 수치는 외부 리뷰어가 과제 스크립트로 같은 data 분할을 재현해 측정한 값이며 노트북에는 포함되지 않음. 리뷰 text에 감성을 가를 정보는 충분하지만 Basic classifier(59.50%)는 train data에서도 낮은 accuracy를 보여 underfitting으로 판단. Validation loss 0.6905도 두 class를 반반으로 찍을 때의 loss(`ln 2 ≈ 0.693`)에 근접.
+<details>
+<summary>상세 ③ 분류 원인 진단 및 seed별 결과</summary>
 
-**가설과 실험.**
+| 가설 | 검증 방법 |
+|---|---|
+| Backbone 표현 품질 부족 | 더 오래 pretraining한 checkpoint 적용 |
+| 학습 가능 범위 제한 | 전체 parameter의 freeze 해제 |
 
-| 가설 | 의미 | 확인 실험 |
-|---|---|---|
-| A. Backbone 품질 | Freeze된 앞쪽 block이 만드는 벡터에 감성 정보가 부족 | 더 오래 pretraining한 checkpoint로 교체 (시나리오 4, 7) |
-| B. 학습 범위 | 벡터는 쓸 만하지만 학습 가능한 parameter가 너무 적음 | Freeze를 풀고 전체 fine-tuning (시나리오 5) |
+공통 조건: train 리뷰 4,000개, classification 3 epoch, validation 800개. 전체 fine-tuning: 실험 셀에서 `prepare_for_classification` 호출 후 모든 parameter를 학습 가능하게 설정 (과제 함수 변경 없음).
 
-- 전체 fine-tuning은 노트북 실험 셀에서 `prepare_for_classification` 호출 뒤 모든 parameter를 다시 학습 가능하게 설정. 과제 함수는 변경하지 않음.
-- Validation 800개에서 accuracy 60% 근처의 표준오차는 약 1.7%p. 그래서 seed 하나짜리 비교는 같은 리뷰에서 예측이 바뀐 수(오답 → 정답, 정답 → 오답)로 McNemar 검정(연속성 보정)을 함께 확인. p 값은 노트북 출력의 예측 변화 수로 별도 계산. 최종 비교는 seed 42, 0, 1 세 개의 평균 사용.
+| Seed 42 설정 | Trainable<br>parameters | Accuracy | Validation<br>loss |
+|---|---:|---:|---:|
+| Baseline | 445,058 | 59.50% | 0.6905 |
+| 4 epoch, 부분 FT | 445,058 | 63.00% | 0.6705 |
+| 2 epoch, 전체 FT<br>lr `5e-4` | 2,378,498 | 65.25% | 0.6336 |
+| 2 epoch, 전체 FT<br>lr `1e-4` | 2,378,498 | 63.13% (요약 출력 기준) | 0.6673 |
 
-**Seed 42 단일 비교 (시나리오 4, 5).** 기준은 Basic 2 epoch backbone, 마지막 block·`final_norm`·head만 학습, learning rate `5e-4`.
+동일 validation 리뷰에서 Baseline 대비 예측 변화:
 
-| 설정 | Trainable parameters | Validation accuracy | Validation loss | 오답 → 정답 / 정답 → 오답 | McNemar p |
-|---|---:|---:|---:|---:|---:|
-| 기준 (2 epoch, 마지막 block) | 445,058 | 59.50% | 0.6905 | — | — |
-| A. 4 epoch backbone | 445,058 | 63.00% (+3.50%p) | 0.6705 | 103 / 75 | ≈ 0.04 |
-| B. 전체 fine-tuning, lr `5e-4` | 2,378,498 | 65.25% (+5.75%p) | 0.6336 | 145 / 99 | ≈ 0.004 |
-| B. 전체 fine-tuning, lr `1e-4` | 2,378,498 | 63.12% (+3.62%p) | 0.6673 | 96 / 67 | ≈ 0.03 |
+| 설정 | 오답 → 정답 | 정답 → 오답 | McNemar p<br>(연속성 보정) |
+|---|---:|---:|---:|
+| 4 epoch, 부분 FT | 103 | 75 | ≈ 0.04 |
+| 2 epoch, 전체 FT<br>lr `5e-4` | 145 | 99 | ≈ 0.004 |
+| 2 epoch, 전체 FT<br>lr `1e-4` | 96 | 67 | ≈ 0.03 |
 
-- A와 B 모두 accuracy 상승으로, 두 원인이 함께 존재한다고 판단.
-- 전체 fine-tuning에서 learning rate를 `1e-4`로 낮추면 `5e-4`보다 낮음. 750 steps 안에서 학습이 덜 진행된 결과로 추정.
+Validation 800개, accuracy 60% 근처에서 단순 표준오차는 약 1.7%p. 단일 seed 비교의 변동성을 고려하여 동일 리뷰의 예측 변화 수에 대한 McNemar 검정(연속성 보정) 수행. p 값은 노트북 출력 기반 별도 계산. 최종 비교에는 seed 3개 평균 사용.
 
-**Seed 3개 평균 (시나리오 6, 7-2).** A와 B를 함께 적용하고, pretraining을 16 epoch까지 연장. 모든 행이 전체 fine-tuning, lr `5e-4` (첫 행 제외).
-
-| 설정 | Validation accuracy 평균 | Seed별 (42 / 0 / 1) | Classification validation loss 평균 |
-|---|---:|---|---:|
-| 기준 (2 epoch, 마지막 block) | 59.46% | 59.50 / 59.88 / 59.00% | 0.6898 |
-| 4 epoch + 전체 fine-tuning | 65.04% | 64.75 / 63.62 / 66.75% | 0.6544 |
-| 8 epoch + 전체 fine-tuning | **67.17%** | 66.75 / 67.12 / 67.62% | 0.6621 |
-| 12 epoch + 전체 fine-tuning | 64.92% | 63.50 / 64.62 / 66.62% | 0.6852 |
-| 16 epoch + 전체 fine-tuning | 66.42% | 66.62 / 66.12 / 66.50% | 0.7154 |
-
-- 최고 설정은 8 epoch + 전체 fine-tuning으로 기준 대비 +7.71%p. Seed 3개 모두 66.75% 이상.
-- Seed 42에서 4 epoch + 전체 fine-tuning(64.75%)은 2 epoch + 전체 fine-tuning(65.25%)과 비슷. 전체 fine-tuning 적용 후에는 pretraining 2 → 4 epoch의 추가 효과가 확인되지 않음.
-- 12·16 epoch는 accuracy가 더 오르지 않고 classification validation loss는 증가.
-
-**Pretraining 4 → 16 epoch (시나리오 7).** 4 epoch checkpoint의 model과 AdamW 상태를 복원해 4 epoch씩 이어서 학습. 같은 training data, batch size, learning rate, seed 42.
-
-| Pretraining | 누적 optimizer steps | Train loss (10 batches) | Validation loss (10 batches) | 전체 validation loss |
+| 설정 | Seed 42 | Seed 0 | Seed 1 | 평균 |
 |---|---:|---:|---:|---:|
+| Baseline | 59.50% | 59.87% | 59.00% | 59.46% |
+| 4 epoch + 전체 FT | 64.75% | 63.63% | 66.75% | 65.04% |
+| 8 epoch + 전체 FT | 66.75% | 67.12% | 67.62% | 67.17% |
+| 12 epoch + 전체 FT | 63.50% | 64.63% | 66.62% | 64.92% |
+| 16 epoch + 전체 FT | 66.62% | 66.12% | 66.50% | 66.42% |
+
+Seed별 값은 노트북 요약 출력 기준. Seed 42에서 4 epoch + 전체 FT(64.75%)의 정확도는 2 epoch + 전체 FT(65.25%)보다 낮음. 두 변경을 결합하더라도 항상 추가 개선이 나타나는 것은 아님.
+
+</details>
+
+<details>
+<summary>상세 ④ Pretraining 연장과 한계</summary>
+
+| Pretraining | 누적<br>steps | Train loss<br>(10 batches) | Validation loss<br>(10 batches) | 전체 LM<br>validation loss |
+|---|---:|---:|---:|---:|
+| 2 epoch | 784 | — | — | 6.3793 |
 | 4 epoch | 1,568 | — | — | 5.7354 |
 | 8 epoch | 3,136 | 5.182 | 5.537 | 5.4984 |
 | 12 epoch | 4,704 | 4.931 | 5.482 | 5.4598 |
 | 16 epoch | 6,272 | 4.725 | 5.472 | 5.4522 |
 
-- Train·validation loss (10 batches)는 각 구간 마지막 정기 평가 값. 전체 validation loss는 LM validation data 전체(target tokens 71,296)에서 계산.
-- 8 epoch 이후 train loss는 계속 감소하지만 validation loss는 거의 정체. 같은 training text를 반복 학습하며 일반화보다 암기가 진행되는 상태.
-- 따라서 현재 Basic backbone의 한계는 block 수보다 pretraining data 양으로 판단. 같은 data로 block을 늘리면 암기만 빨라질 가능성이 큼 (추정, 미검증).
+같은 train data, batch size, lr, seed 42 조건에서 4 epoch씩 이어서 학습. Train·validation loss(10 batches)는 각 구간 마지막 정기 평가, 전체 validation loss는 71,296 target tokens 기준.
 
-**결론.**
-- Basic classification이 낮았던 원인은 backbone 품질과 학습 가능한 범위 두 가지. 전체 fine-tuning과 pretraining 8 epoch로 59.46% → 67.17%.
-- TF-IDF(78.2%)와의 차이는 약 11%p 남음. 더 줄이려면 pretraining data 확대가 필요하지만, 현재 150만 자 encoding에도 약 7분이 걸려 이번 과제에서는 진행하지 않음.
-- 확인하지 않은 원인 후보는 마지막 non-pad 위치만 읽는 방식. 작은 GPT의 마지막 위치 벡터는 next-token 예측 정보 위주일 수 있으나, 과제 요구사항과 달라 실험하지 않음.
-- 실행 로그는 [노트북](gpt-lab.ipynb)의 시나리오 4~7. 추가 checkpoint는 `data/basic_ckpt_{8,12,16}epochs.pth`.
+- Pretraining 데이터 확대 및 block 수 변경 실험은 미수행
+- 마지막 non-pad 위치만 읽는 분류 방식은 과제 요구사항에 따라 유지 (대안 미검증)
+- Basic의 기존 150만 자 내외 encoding 소요 시간 약 7분
+
+실행 근거: [노트북](gpt-lab.ipynb)의 선택 실험 시나리오 1~7-2. Checkpoint: `data/basic_ckpt_{8,12,16}epochs.pth`.
+
+</details>
+
+---
 
 ## 5. 오류와 해결
 
-| 증상 | 재현 조건 | 원인과 확인 |
-|---|---|---|
-| Smoke 생성에 `�` 출력 | `이 영화는`으로 greedy 40 tokens | UTF-8로 decode할 수 없는 byte sequence 생성. Tokenizer round-trip과 prompt 복원 확인 |
-| Light 셀 간 greedy 출력 불일치 | 같은 prompt·길이, `drop_rate=0.1` | Training mode의 dropout 적용이 원인. `eval()` 추가 후 두 셀의 greedy 출력 일치 확인 |
+| 증상 (오류 메시지) | 최소 입력 | 실제 tensor 상태·실패한 불변조건 | 원인 | 수정 후 검증 |
+|---|---|---|---|---|
+| Smoke 생성 결과에 `�` 다수 출력 (오류 메시지 없음) | Smoke checkpoint, prompt `이 영화는`, greedy 40 tokens | 생성된 token을 bytes로 이으면 UTF-8로 완결되지 않는 byte sequence. 한글 한 글자(3 bytes) 중 일부만 생성 | Vocabulary 300개 대부분이 단일 byte token이라 모델이 올바른 byte 순서를 학습하지 못함. 구현 오류가 아닌 학습 규모의 한계 | Tokenizer round-trip으로 원문 복원, 생성 결과의 prompt 부분 정상 복원 확인 |
+| Light 셀 간 greedy 출력 불일치 (오류 메시지 없음) | 같은 checkpoint, 같은 prompt·길이로 greedy 2회, `drop_rate=0.1` | Greedy 생성은 같은 입력에 같은 출력이어야 하는데 두 셀의 결과가 다름 | Training mode에서 dropout이 적용된 상태로 생성 | `model.eval()` 추가 후 두 셀의 greedy 출력 일치 확인 |
 
 ## 6. 참고와 AI 사용
 
@@ -290,8 +510,16 @@ Pretrained checkpoint
 
 ## 7. 회고
 
-- 미래 token 교체 실험으로 causal mask 검증
-- Tiny-batch overfit으로 학습 경로 확인
-- Pretraining loss 감소 후에도 prompt에 따라 다른 generation 반복 양상
-- Pretraining 연장에 따른 validation accuracy 변화 확인. 8 epoch까지 개선, 이후 data 양이 한계
-- 단일 seed 비교는 validation 800개에서 오차가 커서 seed 여러 개와 예측 변화 수로 함께 판단
+- 이해한 개념:
+  - Causal mask는 attention matrix의 대각선 위가 0인지에 더해, 미래 token을 바꿔도 과거 위치의 출력이 그대로인지로 검증 가능
+  - Tiny-batch overfit은 일반화 성능이 아니라 forward → loss → backward → optimizer update 경로가 연결되어 있는지 확인하는 검증
+  - Validation 800개 규모에서는 단일 seed 비교의 변동성이 커서, seed 여러 개의 평균과 같은 리뷰의 예측 변화 수로 함께 판단해야 함
+- 남은 질문:
+  - 8 epoch 이후 분류 성능 정체의 원인이 pretraining data 양인지 모델 크기인지 (미검증)
+  - 마지막 non-pad 위치 대신 전체 token 표현을 활용하면 분류 성능이 달라지는지 (미검증)
+  - Pretraining loss가 감소한 뒤에도 prompt에 따라 generation 반복 양상이 다른 이유
+- 다시 구현할 때 확인할 것:
+  - Head 결합 시 `transpose` 후 `contiguous()` 적용
+  - Generation과 평가 전 `model.eval()` 호출
+  - 분류 logits는 마지막 non-pad 위치에서 선택
+  - 설정 비교 실험은 처음부터 seed 여러 개로 실행
