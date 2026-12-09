@@ -24,6 +24,16 @@ NSMC 리뷰 → Byte-level BPE → Next-token Dataset
 
 - Generation과 classification에 동일한 pretrained checkpoint 사용
 
+- Smoke tensor trace의 입력 조건은 batch size 2, sequence length 8.
+
+| 지점 | Tensor shape | 관찰 |
+|---|---|---|
+| input token ID | `(2, 8)` | 리뷰 조각 2개, 각각 8 tokens |
+| token embedding | `(2, 8, 64)` | token별 벡터 |
+| position embedding | `(8, 64)` | batch 전체에 같은 위치 벡터를 더함 |
+| 합산 → block 0 → block 1 → `final_norm` | 각 `(2, 8, 64)` | token별 표현 크기 유지 |
+| `out_head` | `(2, 8, 300)` | 각 위치의 token 300개에 대한 logits |
+
 ## 2. 핵심 구현
 
 - Byte-level BPE에서 가장 자주 나오는 token pair를 merge하고, `encode`에서 같은 merge 순서 적용
@@ -46,62 +56,139 @@ NSMC 리뷰 → Byte-level BPE → Next-token Dataset
 | Tiny-batch overfit | 5.674 → 0.0030 · 200 steps | 한 batch로 forward부터 optimizer까지 동작 확인 |
 | Greedy generation | Prompt 4 tokens → 전체 44 tokens | Context length 안에서 다음 token을 계속 추가 |
 
+### Day별 test
+
+| 범위 | 통과 수 |
+|---|---:|
+| Day 2 · BPE | 17 |
+| Day 3 · Dataset | 6 |
+| Day 4 · Single-head attention | 10 |
+| Day 5 · Multi-head attention | 12 |
+| Day 6 · LayerNorm, FeedForward, TransformerBlock | 13 |
+| Day 7 · GPT model, loss, generation (Day 6 포함) | 28 |
+| Day 8 · sentiment classification | 11 |
+| 전체 (중복 제외) | 84 |
+
 ## 4. 규모별 실행
 
 ### 4.1 Pretraining
 
 - Smoke·Light·Basic 모두 CUDA에서 설정한 epoch 완료. [설정](src/configs.py) · [실행 로그](gpt-lab.ipynb)
 
-| Run | Vocabulary | Context length | Parameters | Epoch | Optimizer steps |
+#### Model과 data 설정
+
+| Run | Vocab / context length | Embedding / heads / blocks | Parameters | Batch size | Epoch / optimizer steps |
 |---|---:|---:|---:|---:|---:|
-| Smoke | 300 | 32 | 140,160 | 1 | 67 |
-| Light | 1,000 | 64 | 660,224 | 5 | 800 |
-| Basic | 3,000 | 128 | 2,954,112 | 2 | 784 |
+| Smoke | 300 / 32 | 64 / 4 / 2 | 140,160 | 4 | 1 / 67 |
+| Light | 1,000 / 64 | 128 / 4 / 2 | 660,224 | 8 | 5 / 800 |
+| Basic | 3,000 / 128 | 192 / 6 / 4 | 2,954,112 | 16 | 2 / 784 |
 
-| Run | Train / validation text 길이(자) | Train loss 처음 → 마지막 | Validation loss 처음 → 마지막 |
-|---|---:|---:|---:|
-| Smoke | 5,000 / 1,000 | 5.750 → 4.556 | 5.802 → 4.434 |
-| Light | 100,000 / 10,000 | 7.094 → 5.459 | 7.063 → 5.632 |
-| Basic | 1,378,687 / 121,314 | 8.161 → 6.740 | 8.162 → 6.805 |
+| Run | Train / validation text(자) | Train / validation samples | 전체 training input tokens | 기록된 소요 시간 |
+|---|---:|---:|---:|---|
+| Smoke | 5,000 / 1,000 | 270 / 55 | 8,576 | — |
+| Light | 100,000 / 10,000 | 1,282 / 128 | 409,600 | Encoding 10.8초 · 학습 5초 |
+| Basic | 1,378,687 / 121,314 | 6,281 / 557 | 1,605,632 | BPE training 847초 · encoding 432초 |
 
-- Loss 기록 범위는 첫 update 직후부터 마지막 정기 evaluation까지
-- Vocabulary size 차이를 고려해 각 run 내 loss 추세 비교
+#### Loss 결과
 
-![Basic pretraining loss. 로그 step 0부터 600까지 validation loss가 8.162에서 6.805로 하락](images/loss_basic.png)
+| Run | Evaluation steps | 마지막 평가까지 input tokens | Train loss 처음 → 마지막 | Validation loss 처음 → 마지막 |
+|---|---|---:|---:|---:|
+| Smoke | 0, 20, 40, 60 | 7,808 | 5.750 → 4.556 | 5.802 → 4.434 |
+| Light | 0~700 (100 간격) | 358,912 | 7.094 → 5.459 | 7.063 → 5.632 |
+| Basic | 0, 200, 400, 600 | 1,230,848 | 8.161 → 6.740 | 8.162 → 6.805 |
 
-[Smoke loss 그래프](images/loss_smoke.png) · [Light loss 그래프](images/loss_light.png)
+- Loss 기록 범위는 첫 update 직후부터 마지막 정기 evaluation까지.
+- Vocabulary size 차이를 고려해 각 run 내 loss 추세 비교.
+
+![Smoke pretraining loss. Step 0~60의 train·validation loss](images/loss_smoke.png)
+
+![Light pretraining loss. Step 0~700의 train·validation loss](images/loss_light.png)
+
+![Basic pretraining loss. Step 0~600의 train·validation loss](images/loss_basic.png)
 
 ### 4.2 Text generation
 
-- 동일 prompt `이 영화는`에 대한 greedy generation 비교
+- 동일 prompt `이 영화는`에 대한 greedy generation 비교.
 
-| Run | 저장된 출력의 특징 |
+| Run | Greedy 출력 일부 | 관찰 |
+|---|---|---|
+| Smoke | `이 영화는� �������� ��� ������ …` | Prompt 복원, 생성 구간에 `�` 다수 출현 |
+| Light | `이 영화는건가 있는건다... 이 있는건지이 있는 99. 90년 정말 정말 정말 …` | 리뷰 표현 등장과 단어 반복 |
+| Basic | `이 영화는 나서 이러운영화.. 이러운건이 가는 드라마 …` | 리뷰 표현 등장, 문장 연결은 어색함 |
+
+#### Basic의 generation 방식 비교
+
+- 동일 prompt와 checkpoint에 `model.eval()` 적용. 방식마다 새 token 40개 생성.
+
+| 방식 | 저장된 Basic 출력 |
 |---|---|
-| Smoke | 생성 구간에 UTF-8 대체 문자 `�` 다수 출현 |
-| Light | `정말` 같은 리뷰 표현 등장과 단어 반복 |
-| Basic | `내가 본거라` 같은 리뷰 표현 등장. 문장 연결에는 어색함이 남음 |
+| Greedy | `이 영화는 나서 이러운영화.. 이러운건이 가는 드라마이 가는 드라마 내가 본거라. 이러운영화..정말 이러가는 드라마.. 이러운` |
+| `T=0.8` | `이 영화는 다르�기에 마지막 살필요없다. 모두해라.형영화있다.는 좋고요. 느껴켜도 최고^^ 없다이게 자기 생당은 어울는 모든 백감` |
+| `T=0.8, top-k=20` | `이 영화는... 그영화라고, 한다 너무 좋네요.. 개기서 나고 그때도 한 사람인도.. 그냥 봤지만.. 어른다 그냥 한마디로도 자꾸 한나의` |
 
 ### 4.3 Sentiment classification
 
-- 마지막 epoch에서 validation 리뷰 앞부분을 사용해 accuracy 계산
-- 평가한 리뷰 수는 표의 분모에 표시
+- 공통 설정은 AdamW learning rate `5e-4`, weight decay `0.1`, train batch size 16, validation batch size 64.
 
-| Backbone | Train / validation 리뷰 | Max tokens | Epoch | Validation loss 처음 → 마지막 | Validation accuracy |
-|---|---:|---:|---:|---:|---:|
-| Smoke | 2,000 / 500 | 32 | 2 | 0.698 → 0.695 | 49.06% (157/320) |
-| Light | 4,000 / 800 | 64 | 3 | 0.782 → 0.703 | 56.56% (181/320) |
-| Basic | 4,000 / 800 | 128 | 3 | 0.735 → 0.674 | 59.69% (191/320) |
+#### Fine-tuning 설정
+
+| Backbone | Train / validation 리뷰 | Max tokens | Epoch | Trainable / total parameters |
+|---|---:|---:|---:|---:|
+| Smoke | 2,000 / 500 | 32 | 2 | 50,050 / 121,090 |
+| Light | 4,000 / 800 | 64 | 3 | 198,402 / 532,482 |
+| Basic | 4,000 / 800 | 128 | 3 | 445,058 / 2,378,498 |
+
+#### Loss와 accuracy
+
+- 마지막 epoch의 train 리뷰 80개와 validation 리뷰 앞 320개에서 accuracy 계산.
+
+| Backbone | Train loss 처음 → 마지막 | Validation loss 처음 → 마지막 | Train accuracy | Validation accuracy |
+|---|---:|---:|---:|---:|
+| Smoke | 0.710 → 0.693 | 0.698 → 0.695 | 45.00% | 49.06% (157/320) |
+| Light | 0.797 → 0.534 | 0.782 → 0.703 | 68.75% | 56.56% (181/320) |
+| Basic | 0.730 → 0.570 | 0.735 → 0.674 | 71.25% | 59.69% (191/320) |
+
+#### Validation 리뷰 앞 5개의 예측 예시
+
+| 리뷰 | 정답 | Light | Basic |
+|---|---|---|---|
+| 개재미없다. 감독의 연출력의 한계 | 부정 | 긍정 | 긍정 |
+| 이제서야 보게된 대 명작 연출미가 정말 훌륭하다!!!!!!!! | 긍정 | 긍정 | 부정 |
+| 소주미라클을 만들어라 | 부정 | 긍정 | 부정 |
+| 귀여운 캐릭터들도 많이 나와서 보러 가야 겠어요.. | 긍정 | 긍정 | 부정 |
+| 블랙 코미디가 싫어요. | 부정 | 긍정 | 긍정 |
 
 ### 4.4 Basic 후속 실험
 
-| 실험 | Evaluation 범위 | 결과 |
-|---|---|---|
-| Classification baseline | Validation 리뷰 800개 | Accuracy **59.50% (476/800)** · Loss 0.6905 |
-| Pretraining 2 → 4 epoch | 동일 LM validation samples 557개 · target tokens 71,296개 | Validation loss **6.3793 → 5.7354** |
-| Classification train 리뷰 4,000 → 8,000개 | 동일 validation 리뷰 800개 · Basic 2 epoch checkpoint | Accuracy **59.50% → 59.75%** (476 → 478개 정답) · Loss 0.6905 → 0.6938 |
+#### Pretraining 2 → 4 epoch
 
-- Pretraining 연장 후 prompt에 따른 generation 반복의 증가·감소 확인
-- Classification train 리뷰 수 증가에 따른 optimizer steps 증가. [후속 실험 로그](gpt-lab.ipynb)
+- 기존 checkpoint의 model weights와 AdamW 상태를 복원해 추가 학습. 동일 LM validation data 전체에서 평가.
+
+| Pretraining | 누적 optimizer steps | Validation samples / target tokens | Validation loss |
+|---|---:|---:|---:|
+| 2 epoch | 784 | 557 / 71,296 | 6.3793 |
+| 4 epoch | 1,568 | 557 / 71,296 | **5.7354** |
+| 차이 | +784 | 동일 | −0.6439 |
+
+| Prompt | `�` 개수 (2 → 4 epoch) | 3-gram 반복 횟수 (2 → 4 epoch) |
+|---|---:|---:|
+| `이 영화는` | 0 → 0 | 8 → 13 |
+| `배우들의 연기가` | 0 → 0 | 10 → 3 |
+| `다시 보고 싶은` | 0 → 0 | 8 → 1 |
+
+- 같은 prompt별로 greedy 40 tokens 생성. 연속 3 tokens 조합의 재등장 횟수로 반복 비교.
+
+#### Classification train 리뷰 4,000 → 8,000개
+
+- 동일 Basic 2 epoch checkpoint에서 각각 시작해 같은 validation 리뷰 800개에서 평가.
+
+| Train 리뷰 | Optimizer steps | Validation 정답 | Validation accuracy | Validation loss |
+|---|---:|---:|---:|---:|
+| 4,000 (baseline) | 750 | 476/800 | 59.50% | 0.6905 |
+| 8,000 | 1,500 | 478/800 | 59.75% | 0.6938 |
+| 차이 | +750 | +2 | +0.25%p | +0.0033 |
+
+- 리뷰 확대와 함께 optimizer steps도 증가. Accuracy 소폭 상승 및 loss 소폭 증가. [후속 실험 로그](gpt-lab.ipynb)
 
 ## 5. 오류와 해결
 
