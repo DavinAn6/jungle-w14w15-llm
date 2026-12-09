@@ -27,7 +27,7 @@ def token_ids_to_text(token_ids, tokenizer):
 
 def calc_loss_batch(input_batch, target_batch, model, device):
     """
-    TODO (2줄): 한 batch의 next-token cross entropy를 계산합니다.  (교재 5.1.2)
+    TODO : 한 batch의 next-token cross entropy를 계산합니다.  (교재 5.1.2)
 
         logits  (B, T, vocab_size) = model(input_batch)
         target  (B, T)
@@ -37,10 +37,55 @@ def calc_loss_batch(input_batch, target_batch, model, device):
     logits에는 softmax를 적용하지 않고 그대로 넘깁니다.
 
     검증 팁: 학습 전 loss는 ln(vocab_size)에 가까워야 합니다.
-             vocab_size=200이면 ln(200) ≈ 5.3. 크게 다르면 펼치는 순서를 의심하세요.
+            vocab_size=200이면 ln(200) ≈ 5.3. 크게 다르면 펼치는 순서를 의심하세요.
+    ———————————————————————————————————————————————————————————————————————————————————————————
+    하나의 Batch를 모델에 입력하고, 예측 결과와 정답을 비교하여 평균 Loss를 계산
+    
+    Arguments
+        input_batch     : 모델에 입력할 tokenIDs
+        target_batch    : 각 token 위치에서 예측해야 할 정답 tokenIDs
+        model           : GPTModel 객체
+        device          : 연산을 수행할 장치(CPU, GPU)
+    
+    Return : scalar loss
+    
+    Shape
+        B : Batch size
+        T : Sequence length
+        V : Vocabulary size
+
+    * calc_loss_loader() : DataLoader의 여러 Batch를 순회하며 calc_loss_batch() 호출
+    * calc_loss_batch() : 하나의 Batch를 GPTModel에 입력하여 Logits 생성 → Logits와 정답 Token IDs를 인자로 F.cross_entropy() 호출
+    * F.cross_entropy() : 각 token 위치에서 정답 token을 얼마나 잘 예측했는지 CELoss를 계산하고, Batch Mean Loss를 반환하는 PyTorch 함수
     """
-    input_batch, target_batch = input_batch.to(device), target_batch.to(device)
-    raise NotImplementedError("calc_loss_batch를 구현하세요.")
+    ## 모델과 동일한 device에서 연산할 수 있도록 입력과 정답 Tensor 이동
+    input_batch = input_batch.to(device)
+    target_batch = target_batch.to(device)
+    
+    ## 모든 token 위치에 대한 vocabulary logits 계산 (B, T) → (B, T, V)
+    logits = model(input_batch)
+    
+    """ 
+    flatten : 여러 차원을 하나의 차원으로 합치는 함수
+    flatten을 하는 이유 : F.cross_entropy()에 각 token 위치의 예측 점수와 정답 ID를 하나씩 대응시켜 전달하기 위해서
+    
+    logits.flatten(0, 1)
+        0 : 합치기 시작할 차원 (B)
+        1 : 합치기를 끝낼 차원 (T)
+    """
+    
+    ## Batch dimension과 Sequence dimension을 하나로 합침
+    ## 각 행이 하나의 token 위치에 대한 예측 결과가 됨 (B, T, V) → (B*T, V)
+    flat_logits = logits.flatten(0, 1)
+    
+    ## 각 token위치의 정답 ID를 동일한 순서로 펼침 (B, T) → (B*T, )
+    flat_targets = target_batch.flatten()
+    
+    ## 각 위치의 logits와 정답 tokenID를 비교
+    ## F.cross_entropy 내부에서 알아서 계산하고 모든 token 위치에 대한 평균 loss 반환
+    loss = torch.nn.functional.cross_entropy(flat_logits, flat_targets)
+    
+    return loss
 
 
 def calc_loss_loader(data_loader, model, device, num_batches=None):

@@ -193,14 +193,24 @@ class GPTModel(nn.Module):
         self.tok_emb = nn.Embedding(cfg["vocab_size"], cfg["emb_dim"])
         self.pos_emb = nn.Embedding(cfg["context_length"], cfg["emb_dim"])
         self.drop_emb = nn.Dropout(cfg["drop_rate"])
-        self.trf_blocks = nn.Sequential(
-            *[TransformerBlock(cfg) for _ in range(cfg["n_layers"])])
+        self.trf_blocks = nn.Sequential(*[TransformerBlock(cfg) for _ in range(cfg["n_layers"])])
         self.final_norm = LayerNorm(cfg["emb_dim"])
         self.out_head = nn.Linear(cfg["emb_dim"], cfg["vocab_size"], bias=False)
+        """ 
+        * nn.Embedding : 입력된 ID에 해당하는 Embedding Vector를 가져오는 Layer. 내부 벡터는 학습을 통해 갱신됨
+        * tok_emb : Token Embedding Layer / tok_emb.weight : Token Embedding Matrix)
+        * pos_emb : Position Embedding Layer / pos_emb.weight : Position Embedding Matrix)
+        * drop_emb : (Token Embedding + Position Embedding) 결과에 Dropout을 적용하는 Layer
+        * trf_blocks : 여러 TransformerBlock을 순차적으로 연결
+            nn.Sequential : 등록된 모듈을 순서대로 실행하는 컨테이너
+            안에 내용은 TransformerBlock을 n_layer개 생성하고 순차적으로 연결
+        * final_norm : TransformerBlock을 모두 통과한 token 벡터를 최종 정규화
+        * out_head : 각 token 벡터를 vocabulary logits로 변환
+        """
 
     def forward(self, in_idx):
         """
-        TODO (약 7줄): token ID에서 logits까지 계산합니다.
+        TODO : token ID에서 logits까지 계산합니다.
 
             in_idx (B, T)
             -> token embedding (B, T, C) + position embedding (T, C)   브로드캐스팅으로 더함
@@ -209,24 +219,120 @@ class GPTModel(nn.Module):
 
         - 위치 인덱스는 0..T-1입니다. 입력과 같은 device에 만들어야 GPU에서 오류가 나지 않습니다.
         - logits는 softmax 전 점수입니다. loss는 train.py의 calc_loss_batch에서 계산합니다.
-        """
-        raise NotImplementedError("GPTModel.forward를 구현하세요.")
+        ———————————————————————————————————————————————————————————————————————————————————————————
+        in_idx : input indices, GPTModel에 입력되는 tokenID들을 담은 tensor (B, T)
+        B : Batch size
+        T : Sequence length
+        C : embedding dimension
+        V : vocabulary size
 
+        [1] Input tokenIDs
+            |
+        [2] Input embedding (token embedding + position embedding)
+            |
+        [3] Embedding dropout
+            |
+        [4] TransformerBlock(12개)
+            |
+        [5] Final LayerNorm
+            |
+        [6] Output Head
+            |
+        [7] Vocabulary Logits (B, T, V)
+        """
+        ## 각 tokenID에 대응하는 token embedding vector 가져옴 (B, T) → (B, T, C)
+        token_embed = self.tok_emb(in_idx)
+        
+        ## Sequence length. shape[1]가 (B, T)에서 T 차원 크기를 가져옴
+        sequence_len = in_idx.shape[1]
+        
+        ## 각 token의 position index 생성
+        ## torch.arange(sequence_len, ...) : 0부터 (sequence_len - 1)까지의 정수를 담은 Tensor를 생성
+        ## device=in_idx.device : 입력 Tensor와 동일한 장치(CPU 또는 GPU)에 생성
+        positions = torch.arange(sequence_len, device=in_idx.device)
+        
+        ## 각 position index에 대응하는 position embedding vector 가져옴 (T, ) → (T, C)
+        position_embed = self.pos_emb(positions)
+        
+        ## token embedding vector와 position embedding vector 를 더함
+        x = token_embed + position_embed
+        
+        ## Eval mode에서는 dropout이 적용되지 않음
+        x = self.drop_emb(x) 
+        
+        ## Transformer block들을 순차적으로 통과
+        x = self.trf_blocks(x)
+        
+        ## 모든 Transformer block을 통과한 token 벡터에 LayerNorm 한번 더 적용
+        x = self.final_norm(x)
+        
+        ## 각 token 벡터를 vocabulary 전체에 대한 예측 점수로 변환 (B, T, C) → (B, T, V)
+        logits = self.out_head(x)
+        
+        return logits
+        
 
 def generate_text_simple(model, idx, max_new_tokens, context_size):
     """
-    TODO (약 7줄): greedy 방식으로 max_new_tokens개를 이어 붙입니다.  (교재 4.7)
+    TODO : greedy 방식으로 max_new_tokens개를 이어 붙입니다.  (교재 4.7)
 
     max_new_tokens번 반복하면서:
       1) idx의 뒤쪽 context_size개만 잘라 model에 넣는다   (context window 초과 방지)
       2) 마지막 위치의 logits만 꺼낸다
       3) 가장 점수가 높은 token 하나를 고른다              (B, 1) 모양 유지
-      4) idx 뒤에 이어 붙인다
-
-    Args:    idx (B, T)
-    Returns: (B, T + max_new_tokens)
-
+      4) idx 뒤에 이어 붙인다'
+    
     생성 중에는 gradient가 필요 없으므로 torch.no_grad()로 감쌉니다.
     temperature/top-k를 붙인 확장판은 train.py의 generate()로 제공됩니다.
+        => generate_text_simple()보다 다양한 방식으로 token을 선택할 수 있는 generate() 함수가 train.py에 이미 구현되어 있다는 뜻
+    
+    ———————————————————————————————————————————————————————————————————————————————————————————
+    Greedy Autoregressive Generation 방식으로 다음 token을 하나씩 예측해서 기존 입력에 추가
+    
+    Args
+        model           : GPTModel 객체
+        idx             : 최초 입력 tokenIDs (B, T)
+        max_new_tokens  : 추가로 생성할 token 개수
+        context_size    : 모델에 전달할 최대 token 개수
+    
+    Returns
+        최초 입력 + 새로 생성된 tokenIDs (B, T + max_new_tokens)
     """
-    raise NotImplementedError("generate_text_simple을 구현하세요.")
+     
+    ## with : 특정 설정을 들여쓰기된 코드 블록 안에서만 적용하는 Python 문법
+    with torch.no_grad():
+        
+        ## max_new_tokens 개수만큼 다음 token 예측 반복
+        for i in range(max_new_tokens):
+            
+            #! [1] Context window 적용
+            ## 모든 batch(:)에서 뒤쪽 context_size개의 token(-context_size:)만 추출
+            ## NOTE : Python의 Slicing은 범위를 초과하면 존재하는 원소까지만 가져옴 (B, T) → (B, min(T, context_size))
+            context_window_tokens = idx[:, -context_size:]
+            
+            #! [2] GPTModel forward
+            ## 현재 입력의 모든 token위치에 대한 logits 계산 
+            ## (B, T_context) → (B, T_context, V)
+            ## T_context : context window에 맞게 잘라낸 sequence length
+            ## model(context_window_tokens) ⟶ pytorch.nn.Module.__call__() ⟶ GPTModel.forward() 실행 ⟶ logits 반환
+            logits = model(context_window_tokens)
+            
+            #! [3] 다음 token 예측에 필요한 Logits 추출
+            ## 현재 Sequence 뒤에 이어질 token을 생성하려면 마지막 위치의 Logits만 필요함
+            ## [:, -1, :] : 모든 Batch에서 마지막 token 위치의 Vocabulary 전체 예측 점수 추출
+            ## (B, T_context, V) → (B, V)
+            next_token_logits = logits[:, -1, :]
+            
+            #! [4] Greedy Decoding
+            ## torch.argmax : 가장 큰 logits 값을 가진 원소의 index 반환
+            ## Vocabulary에서 가장 높은 logits의 index  선택 (B, V) → (B, 1)
+            idx_next = torch.argmax(next_token_logits, dim=-1, keepdim=True)
+            
+            #! [5] 기존 Token sequence에 새 token 추가
+            ## torch.cat : 여러 tensor를 기존 dimension 기준으로 concatenate
+            ## Sequence dimension(dim=1)을 기준으로 연결 (B, T) + (B, 1) → (B, T+1)
+            idx = torch.cat((idx, idx_next), dim=1)
+            
+        return idx
+            
+            
