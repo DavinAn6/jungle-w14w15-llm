@@ -40,4 +40,54 @@ def scaled_dot_product_attention(queries, keys, values, mask=None, dropout=None)
     - softmax 축이 마지막 축이 아님             -> 행 합이 1이 아님
     - mask의 True/False를 반대로 사용           -> 미래 weight 테스트 실패
     """
-    raise NotImplementedError("scaled_dot_product_attention을 구현하세요.")
+    
+    #! [1] Attention Score 계산
+    ## 각 Query와 Key 사이의 Attention score 계산
+    ## 마지막 두 축을 transpose: (..., T, D) ⟶ (..., D, T)
+    atten_scores = queries @ keys.transpose(-2, -1)
+    
+    #! [2] Mask 적용
+    ## mask가 존재하면 True인 위치의 Attention score를 negative infinity(-inf)로 변경
+    ## Softmax 단계에서 e의 exponent을 거치면서 해당 위치의 Attention weight는 0이 됨
+    if mask is not None:
+        atten_scores = atten_scores.masked_fill(mask, -torch.inf)
+    
+    #! [3] Attention Weight 계산
+    ## Key dimension의 제곱근으로 나눠서 score의 편차 조정
+    ## 마지막 축 (Key 방향)에 softmax를 적용하고 Attention weight 계산
+    d_k = keys.shape[-1]
+    atten_weights = torch.softmax(atten_scores / d_k**0.5, dim=-1)
+    
+    #! [4] Context Vector 계산
+    ## 각 token의 Value를 Attention weight 만큼 가져와 합산
+    ## dropout이 있으면 weighted sum에 사용하는 weight에만 적용 (Attention Weight를 덮어쓰지 말고 별도로 유지)
+    if dropout is not None:
+        context_vector = dropout(atten_weights) @ values
+    else:
+        context_vector = atten_weights @ values
+    
+    ## dropout 적용 전의 Attention weight를 반환
+    return context_vector, atten_weights
+
+    """ NOTE =========================================================================================
+    * 과제에서는 mask, dropout이 None일 수도 있어서 is not None 조건문 필요
+    * 
+    
+    atten_scores = queries @ keys.transpose(-2, -1)
+    
+    if mask is not None:
+        atten_scores = atten_scores.masked_fill(mask, -torch.inf)
+        
+    d_k = keys.shape[-1]
+    atten_weights = torch.softmax(atten_scores / d_k**0.5, dim=-1)
+    
+    if dropout is not None:
+        context_vector = dropout(atten_weights) @ values
+    else:
+        context_vector = atten_weights @ values
+        
+    return context_vector, atten_weights
+    """ 
+    
+    
+    
