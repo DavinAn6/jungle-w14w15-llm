@@ -497,12 +497,40 @@ Seed별 값은 노트북 요약 출력 기준. Seed 42에서 4 epoch + 전체 FT
 
 ## 5. 오류와 해결
 
+### 안다빈
+
 | 증상 (오류 메시지) | 최소 입력 | 실제 tensor 상태·실패한 불변조건 | 원인 | 수정 후 검증 |
 |---|---|---|---|---|
 | Smoke 생성 결과에 `�` 다수 출력 (오류 메시지 없음) | Smoke checkpoint, prompt `이 영화는`, greedy 40 tokens | 생성된 token을 bytes로 이으면 UTF-8로 완결되지 않는 byte sequence. 한글 한 글자(3 bytes) 중 일부만 생성 | Vocabulary 300개 대부분이 단일 byte token이라 모델이 올바른 byte 순서를 학습하지 못함. 구현 오류가 아닌 학습 규모의 한계 | Tokenizer round-trip으로 원문 복원, 생성 결과의 prompt 부분 정상 복원 확인 |
 | Light 셀 간 greedy 출력 불일치 (오류 메시지 없음) | 같은 checkpoint, 같은 prompt·길이로 greedy 2회, `drop_rate=0.1` | Greedy 생성은 같은 입력에 같은 출력이어야 하는데 두 셀의 결과가 다름 | Training mode에서 dropout이 적용된 상태로 생성 | `model.eval()` 추가 후 두 셀의 greedy 출력 일치 확인 |
 
+### 정승영
+
+| 증상 (오류 메시지) | 최소 입력 | 실제 tensor 상태·실패한 불변조건 | 원인 | 수정 후 검증 |
+|---|---|---|---|---|
+| Day 4 전치 연산에서 `AttributeError` | 작은 Q·K 텐서로 점수 계산 | 점수 행렬을 만들기 전에 실패 | 메서드 이름을 `transport`로 잘못 입력 | `transpose`로 고친 뒤 어텐션 테스트 10개 통과 |
+| Day 6 FFN에 정규화 전 입력 전달 | 배치 1개, 토큰 2개, 토큰당 성분 4개 | FFN 입력은 norm2 출력이어야 함 | self.ff(shortcut)으로 보관한 잔차를 넘김 | self.ff(x)로 수정. AI가 작은 입력에서 norm2 출력과 실제 FFN 입력이 같은지 비교했고, selfcheck 13개가 통과했다. |
+| Day 7 `NameError: name 'F' is not defined` | `TestCalcLossBatch`에서 손실 계산 | 점수와 정답을 펼친 뒤 cross entropy 호출에서 중단 | `F` 별칭이 정의되지 않음 | `torch.nn.functional.cross_entropy`로 수정해 손실 테스트 3개 통과 |
+| Day 8 Basic 백본의 입력 길이 한도 초과 | Basic 한도 128, 250토큰 입력, `max_length=200` | 모델에 전달하는 길이 ≤ 128 | 잘라낼 때만 백본 한도를 적용하고 패딩에는 요청 길이를 사용 | 자르기와 패딩에 같은 상한을 적용. 긴 입력과 짧은 입력의 회귀 테스트 통과 |
+
+### 정승수
+
+Day별 트러블슈팅 로그(`d2`~`d6_trouble_shot_log.md`, `dev/suu` 브랜치)를 기준으로 정리.
+
+| 증상 (오류 메시지) | 최소 입력 | 실제 tensor 상태·실패한 불변조건 | 원인 | 수정 후 검증 |
+|---|---|---|---|---|
+| Day 2 `AssertionError: merge 순서가 다릅니다: [262, 104, 262, 101, 103]` | `TestTrain::test_merges_match_hand_calculation` | `self.merges`에는 병합한 pair 목록(`[(101, 101), (101, 102), (260, 261)]`)이 있어야 하는데 병합 후 token ID 목록이 저장됨 | `merge_pair`의 반환값(병합 후 ids)을 `self.merges`에 대입 | `self.merges.append(tok_pair)`로 수정하고 `ids`는 새 목록으로 교체. 동률 처리 수정 후 병합 순서 테스트 통과 |
+| Day 2 `AssertionError: merge 순서가 다릅니다: [(101, 101), (260, 101), (261, 102)]` | 같은 테스트, 첫 병합 이후 | `(260, 101)`과 `(101, 102)`의 빈도가 같으면 첫 ID가 작은 `(101, 102)`를 골라야 함 | `max(counts, key=counts.get)`에 동률 규칙이 없음 | 정렬 기준을 (빈도 내림차순, 첫 ID, 두 번째 ID)로 변경. `test_merges_match_hand_calculation` 통과 |
+| Day 2 `AssertionError: assert [202, 203, 521] == [b'aa', b'ab', b'aaab']` | `TestTrain::test_new_token_bytes_and_ids` | 새 token에 bytes가 아닌 정수가 등록됨 | 두 token ID를 더함 (`101 + 101 = 202`) | `id_to_token`으로 각 ID의 bytes를 조회해 연결. 수정 후 테스트 재실행 결과는 로그에 기록 없음 |
+| Day 3 `test_target_is_input_shifted_by_one` 실패 (`_ds(100, 8, 8)[0]`에서 중단) | token 100개, `max_length=8`, `stride=8` | `self.input_ids`가 샘플 리스트가 아니라 마지막 tensor 하나로 교체됨 | 반복마다 tensor를 대입해 이전 샘플을 덮어씀 | `append`로 샘플을 누적. 제공 Dataset 테스트 통과 |
+| Day 3 target 시작 위치 오류 (오류 메시지 없음) | `max_length=8`, `stride=4` | target은 input보다 항상 한 칸 뒤에서 시작해야 함 | target 이동량에 `stride`를 사용 | target 시작을 `st + 1`로 바꾸고 `stride`는 다음 샘플 시작점 이동에만 사용. 제공 Dataset 테스트 통과 |
+| Day 3 테스트 통과 후 짧은 target 생성 (오류 메시지 없음) | token 10개, `max_length=8`, `stride=2` | `st=2`에서 input 8개, target 7개 | 종료 조건에 샘플 길이가 아닌 `stride`를 사용 | 조건을 `st + max_length < len(token_ids)`로 변경. 수정 후 테스트 재실행 결과는 로그에 기록 없음 |
+| Day 5 wrapper에서 `torch.cat`에 tensor가 아닌 값 전달 | `return_attention_weights=True`로 head 호출 | 목록 원소가 tensor가 아닌 `(context, weight)` 튜플 | 반환 옵션에 따라 반환값이 튜플로 바뀜 | context와 weight를 별도 목록에 모아 각각 `cat`, `stack`. Attention 테스트 46 passed, 1 skipped (Mac 환경 CUDA 테스트 skip) |
+| Day 6 FFN이 attention 결과를 받지 못함 (오류 메시지 없음) | `TransformerBlock.forward` 코드 검토 | 두 번째 경로의 입력은 첫 번째 경로의 결과여야 함 | `norm2`에 원래 입력 `x`를 전달 | `norm2(t_reslt)`로 수정한 코드 확인. 이 확인 과정에서는 테스트 미실행 |
+
 ## 6. 참고와 AI 사용
+
+### 안다빈
 
 | 출처 | 참고한 내용 | 먼저 실행한 것 | 검증 근거 |
 |---|---|---|---|
@@ -510,7 +538,29 @@ Seed별 값은 노트북 요약 출력 기준. Seed 42에서 4 epoch + 전체 FT
 | AI | `�` 원인, initial loss 해석 | Generation과 initial loss 점검 셀 실행 | Tokenizer round-trip, loss test, causal mask 실험 확인 |
 | AI | REPORT 정리, 그래프, Basic 후속 실험 | 기본 노트북 실행 결과와 checkpoint 확보 | 저장 출력과 표·그래프 수치 대조, validation 범위 확인 |
 
+### 정승영
+
+| 출처 (교재 / HINTS.md 단계 / 동료 / AI) | 질문·참고 내용 | 먼저 시도한 것 | 직접 검증한 방법 |
+|---|---|---|---|
+| ChatGPT · Day 4 | Q·K의 행과 열, 마스크와 스케일링의 역할을 문답으로 학습하고 실험 코드와 보고서 정리를 도움받았다. | 단일 헤드 어텐션 함수를 작성하고 단위 테스트를 실행했다. | WSL에서 마스크 전후 가중치, 미래 입력 변경 전후 출력, 스케일링 전후 가중치를 직접 비교했다. |
+| ChatGPT · Day 5 | 축의 의미와 순서, Day 4 함수 호출, 출력 투영층, `reshape`와 `view`의 차이를 그림과 문답으로 확인하고 코드 주석 정리를 도움받았다. | 객관식 힌트를 바탕으로 `forward`를 직접 작성했다. 반환값에 밑줄이 표시된 뒤 빠진 Day 4 함수 호출을 추가했다. | WSL의 `mini-gpt` 환경에서 Day 5 Unit 테스트와 selfcheck를 직접 실행했다. |
+| ChatGPT · Day 6 | shape와 keepdim, 두 잔차 경로, 변수 x의 갱신을 문답으로 확인하고 주석과 기록 정리를 도움받았다. | LayerNorm, FeedForward, TransformerBlock을 직접 작성했다. 코드 검토 후 FFN에 넘길 값을 직접 수정했다. | Windows와 WSL에서 LayerNorm 테스트를 실행했고, WSL에서 FeedForward와 TransformerBlock 단위 테스트를 직접 실행했다. |
+| ChatGPT · Day 7 | logits 축, 위치 번호의 장치, 생성에서 마지막 위치를 고르는 이유, cross entropy와 tiny-batch 결과를 문답으로 학습했다. 실행 로그 해석과 주석 정리를 도움받았다. | 세 함수를 작성했고 `F` 오류를 직접 수정했다. | WSL에서 Day 7 selfcheck를 실행하고 VS Code에서 tiny-batch, CUDA Smoke 학습과 greedy 생성을 실행했다. |
+| ChatGPT · Day 8 | 개념 문답 후 사용자 요청에 따라 분류 TODO 두 개와 한국어 주석을 작성했다. 길이 상한 수정, 회귀 테스트, 실습 실행 및 보고서를 맡았다. | 사용자는 분류 출력 크기와 파라미터 동결을 문답으로 확인했다. | AI가 전체 테스트와 실제 학습 결과를 확인했다. 검증 손실·정확도, 패딩 불변성, 생성 길이를 기록했다. |
+
+### 정승수
+
+| 출처 | 질문·참고 내용 | 먼저 시도한 것 | 직접 검증한 방법 |
+|---|---|---|---|
+| AI · Day 2 | `get_pair_counts`를 한 번 순회로 바꾸는 방법, `ids`와 `merges`의 역할, 동률 처리 정렬식, token ID와 bytes의 차이. `merges.append`와 정렬식 변경은 요청에 따라 AI가 직접 반영 | 인접 pair를 두 번 순회해 세는 방식을 구상하고 `train`을 작성 | 실패 로그와 작은 예시로 확인, 병합 순서 단일 테스트 실행 |
+| AI · Day 3 | 정답 대신 질문으로 디버깅 요청. 대입과 누적의 차이, 슬라이싱 동작, target 이동량과 stride의 차이. 종료 조건은 AI 코드 제안을 반영 | `GPTDatasetV1`을 직접 작성하고 수정 | 제공 Dataset 테스트 실행, token 10개·`max_length=8`·`stride=2` 반례로 종료 조건 오류 확인 |
+| AI · Day 4 | Q·K·V와 `(B, H, T, D)` 축의 의미, dropout 적용 방식, scaling과 반환값 오류 | `scaled_dot_product_attention` 작성 | Attention 테스트 실행 (결과는 로그에 기록 없음) |
+| AI · Day 5 | 두 클래스의 생성자·학습용 TODO·wrapper 전용 테스트를 AI가 제공. `src/attention.py`의 `forward`는 직접 적은 단계별 주석을 기준으로 AI에 구현 요청 | Wrapper의 `forward`를 직접 작성하고 반환값·축·head의 의미를 질문하며 수정 | Attention 테스트와 wrapper 테스트 함께 실행, 46 passed, 1 skipped |
+| AI · Day 6 | 완성된 설명 대신 한 질문씩 구현의 논리 근거를 묻도록 요청. 평균 shape, `scale`·`shift` parameter 수, GELU와 residual의 역할 | `LayerNorm`, `FeedForward`, `TransformerBlock`을 직접 작성 | FFN 입력 수정을 코드에서 확인 (테스트 미실행) |
+
 ## 7. 회고
+
+### 안다빈
 
 - 이해한 개념:
   - Causal mask는 attention matrix의 대각선 위가 0인지에 더해, 미래 token을 바꿔도 과거 위치의 출력이 그대로인지로 검증 가능
@@ -525,3 +575,23 @@ Seed별 값은 노트북 요약 출력 기준. Seed 42에서 4 epoch + 전체 FT
   - Generation과 평가 전 `model.eval()` 호출
   - 분류 logits는 마지막 non-pad 위치에서 선택
   - 설정 비교 실험은 처음부터 seed 여러 개로 실행
+
+### 정승영
+
+- 사전 학습과 감성 분류는 GPT 백본을 재사용하며, 각 작업에 필요한 위치와 정답을 골라 손실을 계산한다.
+- 작은 배치 반복은 학습 경로를 확인하고, 분류 성능은 따로 둔 검증 리뷰에서 측정했다.
+- 재구현할 때 어휘 크기, 위치 인덱스 장치, 유효 입력 길이, 점수와 라벨의 축을 먼저 점검한다.
+
+### 정승수
+
+- 이해한 개념:
+  - target의 한 칸 이동은 다음 token 예측이라는 학습 목표이고, stride는 다음 샘플의 시작점까지 이동하는 거리로 서로 다른 개념
+  - Multi-head attention은 입력 token을 나누는 것이 아니라 전체 입력을 서로 다른 Q·K·V 가중치로 투영하는 구조. Head로 나눠도 주요 산술 연산량은 wrapper 방식과 같고, 차이는 반복 호출을 큰 행렬 연산으로 묶는 데 있음
+  - LayerNorm은 token 하나의 feature 축에서만 정규화하며, `scale`·`shift`는 원래 벡터를 복원하는 값이 아니라 필요한 크기와 위치를 feature별로 다시 학습하는 값
+- 남은 질문:
+  - Wrapper와 head 배치 처리 구현에 같은 가중치를 넣었을 때 출력과 gradient가 같은지, 실제 실행 속도는 몇 개의 head부터 차이가 나는지 (후속 실험 미진행)
+- 다시 구현할 때 확인할 것:
+  - 제공 테스트를 통과해도 `stride`와 `max_length`가 다른 작은 반례로 경계 조건 확인
+  - 초기화 한 줄만 보지 말고 그 뒤에 실행되는 코드까지 따라가기
+  - 축을 줄였을 때의 shape와 학습 parameter 개수를 직접 세보기
+  - 두 번째 residual 경로의 입력이 첫 번째 경로의 결과인지 확인
