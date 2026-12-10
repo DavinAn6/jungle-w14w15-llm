@@ -18,7 +18,9 @@ NSMC 영화 리뷰 기반 byte-level BPE, GPT 사전 학습, 텍스트 생성 �
 
 ## 1. 전체 흐름 ⭐
 
-### [mini GPT 모델 구성 (HTML)](images/mini%20GPT%20%EB%AA%A8%EB%8D%B8%20%EA%B5%AC%EC%84%B1.html)
+<img src="images/model_flow.png" alt="mini GPT 전체 흐름. Raw Text → BPE Tokenizer → Dataset & Embedding → GPT Backbone 이후 Language Model Head(text generation)와 Classification Head(sentiment classification)로 분기" width="100%">
+
+### 상세 구성: [mini GPT 모델 구성 (HTML)](https://raw.githack.com/DavinAn6/jungle-w14w15-llm/DA/images/mini%20GPT%20%EB%AA%A8%EB%8D%B8%20%EA%B5%AC%EC%84%B1.html)
 
 Basic: Vocabulary 3,000 · Context 128 · Embedding 192 · 6 Heads · 4 Blocks
 
@@ -287,10 +289,10 @@ Loss 기록 범위: 첫 update 직후부터 마지막 정기 evaluation까지 (�
 | Train | 5.750 → 4.556 | 7.094 → 5.459 | 8.161 → 6.740 |
 | Validation | 5.802 → 4.434 | 7.063 → 5.632 | 8.162 → 6.805 |
 
-<p><img src="images/loss_smoke.png" alt="Smoke loss curve" width="32%"> <img src="images/loss_light.png" alt="Light loss curve" width="32%"> <img src="images/loss_basic.png" alt="Basic loss curve" width="32%"></p>
+<img src="images/loss_all_runs.png" alt="Smoke, Light, Basic pretraining의 train·validation loss curve. 규모별 Y축 범위가 다름" width="100%">
 
 - 세 규모 모두 Train·Validation Loss 감소. 실제 리뷰 데이터에 대한 next-token 학습 진행 확인
-- Vocabulary 크기와 token 단위가 달라 절대 loss의 직접 비교는 어려움. 균등 예측 기준 `ln(V)`: Smoke 5.70 / Light 6.91 / Basic 8.01
+- Vocabulary 크기와 token 단위가 달라 절대 loss의 직접 비교는 어려움. 균등 예측 기준 `ln(V)`: Smoke 5.70 / Light 6.91 / Basic 8.01. 그래프의 Y축 범위도 규모별로 다름
 - 모델 크기, 데이터, vocabulary, 학습량이 동시에 변경되어 개별 요소의 효과는 분리하지 못함
 
 ### 4.3 Text Generation 및 Sentiment Classification
