@@ -139,7 +139,7 @@ Day별 구현 직후 Unit Test 및 [노트북](gpt-lab.ipynb) 기반 구조적 �
 | Scaling 미적용 | 0.873 |
 | Scaling 적용 | 0.365 |
 
-- 미래 token(위치 3~4) 변경 후 과거 위치(0~2)의 출력 불변 확인
+- 미래 token(위치 3\~4) 변경 후 과거 위치(0\~2)의 출력 불변 확인
 
 </details>
 
@@ -171,7 +171,7 @@ Attention weight shape: `(1, 2, 5, 5)` (head 0 출력)
 ```
 
 - Mask 적용 후 대각선 위쪽의 attention weight가 모두 0으로 변경
-- 미래 token(위치 5~7) 변경 후 과거 위치(0~4)의 출력 일치 확인
+- 미래 token(위치 5\~7) 변경 후 과거 위치(0\~4)의 출력 일치 확인
 - `torch.allclose(..., atol=1e-5)` → True
 - `transpose` 이후 `view` 오류 재현 및 `contiguous()` 처리 후 정상 변환 확인
 
