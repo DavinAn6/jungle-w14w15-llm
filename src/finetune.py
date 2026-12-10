@@ -97,7 +97,15 @@ def prepare_for_classification(model, num_classes=2):
 
     out_head를 교체하면 이 model로는 더 이상 다음 token을 생성할 수 없습니다.
     """
-    raise NotImplementedError("prepare_for_classification을 구현하세요.")
+    model.requires_grad_(False)  # 사전 학습된 파라미터를 먼저 모두 동결한다.
+    old_head = model.out_head
+    model.out_head = nn.Linear(
+        old_head.in_features, num_classes,  # 임베딩 성분 수를 긍정·부정 점수로 바꾼다.
+        device=old_head.weight.device, dtype=old_head.weight.dtype,
+    )
+    model.trf_blocks[-1].requires_grad_(True)  # 마지막 블록을 분류 작업에 맞게 조정한다.
+    model.final_norm.requires_grad_(True)  # 새 출력층에 들어가는 표현의 크기와 기준을 조정한다.
+    return model
 
 
 def last_token_logits(model, input_batch, pad_token_id=0):
@@ -119,7 +127,11 @@ def last_token_logits(model, input_batch, pad_token_id=0):
         뒤쪽이 <pad>로 채워져 있으면 padding 자리를 읽게 됩니다.
         같은 문장인데 padding 길이만 달라도 결과가 바뀝니다. 테스트가 이걸 잡습니다.
     """
-    raise NotImplementedError("last_token_logits를 구현하세요.")
+    logits = model(input_batch)  # 리뷰별 각 위치의 분류 점수 (B, T, num_classes).
+    valid_lengths = (input_batch != pad_token_id).sum(dim=1)  # 오른쪽 패딩을 빼고 실제 토큰을 센다.
+    last = (valid_lengths - 1).clamp_min(0)  # 토큰 개수를 위치로 바꾸고, 전부 패딩이면 0을 쓴다.
+    batch = torch.arange(input_batch.shape[0], device=logits.device)
+    return logits[batch, last]  # 각 리뷰의 마지막 실제 토큰에서 분류 점수 한 줄을 고른다.
 
 
 def calc_accuracy_loader(data_loader, model, device, num_batches=None, pad_token_id=0):
@@ -216,7 +228,8 @@ def classify_review(text, model, tokenizer, device, max_length=None, pad_token_i
     supported_context_length = model.pos_emb.weight.shape[0]
     if max_length is None:
         max_length = supported_context_length
-    input_ids = input_ids[:min(max_length, supported_context_length)]
+    max_length = min(max_length, supported_context_length)  # 자르기와 패딩에 같은 모델 한도를 사용한다.
+    input_ids = input_ids[:max_length]
     input_ids += [pad_token_id] * (max_length - len(input_ids))
     input_tensor = torch.tensor(input_ids, device=device).unsqueeze(0)
     with torch.no_grad():

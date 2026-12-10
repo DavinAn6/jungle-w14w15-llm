@@ -108,6 +108,26 @@ class TestLastTokenLogits:
             "모든 token이 pad인 샘플에서 위치 -1을 읽고 있습니다. 유효 위치가 0보다 작아지지 않게 하세요."
 
 
+class TestClassifyReview:
+    def test_requested_length_cannot_exceed_backbone_context(self):
+        """긴 리뷰를 잘라낸 뒤 패딩으로 백본 한도를 다시 넘지 않아야 한다."""
+        from configs import BASIC_CONFIG
+        from finetune import classify_review, prepare_for_classification
+        from model import GPTModel
+
+        model = prepare_for_classification(GPTModel(BASIC_CONFIG))
+        tokenizer = DummyTokenizer()
+        device = torch.device("cpu")
+        long_review = "가" * 250
+        long_prediction = classify_review(long_review, model, tokenizer, device, max_length=200)
+        assert long_prediction == classify_review(long_review[:128], model, tokenizer, device)
+
+        short_review = "가" * 10
+        assert classify_review(short_review, model, tokenizer, device, max_length=200) == (
+            classify_review(short_review, model, tokenizer, device)
+        )
+
+
 class TestTrainingPieces:
     def test_loss_and_gradient(self):
         """분류 loss는 scalar이고, 학습 가능한 마지막 block까지 gradient가 도달한다."""
