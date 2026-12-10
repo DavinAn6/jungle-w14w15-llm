@@ -379,7 +379,7 @@ Loss 기록 범위: 첫 update 직후부터 마지막 정기 evaluation까지 (�
 
 Pretraining 연장 및 전체 fine-tuning에서 각각 개선 확인. 두 변경을 함께 적용하여 seed 3개(42, 0, 1)로 재검증
 
-<img src="images/%EC%82%AC%EC%A0%84%ED%95%99%EC%8A%B5%20%EC%86%90%EC%8B%A4%EA%B3%BC%20%EA%B0%90%EC%84%B1%20%EB%B6%84%EB%A5%98%20%EC%A0%95%ED%99%95%EB%8F%84%20%EB%B9%84%EA%B5%90.png" alt="Basic 후속 실험: Pretraining epoch별 LM validation loss와 3개 seed 분류 accuracy" width="900">
+<img src="images/%EC%82%AC%EC%A0%84%ED%95%99%EC%8A%B5%20%EC%86%90%EC%8B%A4%EA%B3%BC%20%EA%B0%90%EC%84%B1%20%EB%B6%84%EB%A5%98%20%EC%84%B1%EB%8A%A5%20%EB%B9%84%EA%B5%90.png" alt="Basic 후속 실험: Pretraining epoch별 LM validation loss와 3개 seed 분류 accuracy" width="900">
 
 | 설정 | Validation accuracy (평균) | Classification validation loss (평균) |
 |---|---:|---:|
